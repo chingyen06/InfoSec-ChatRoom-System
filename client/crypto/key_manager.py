@@ -35,3 +35,67 @@ def serialize_private_key(private_key):
         format=serialization.PrivateFormat.Raw,
         encryption_algorithm=serialization.NoEncryption(),
     )
+
+
+# X25519 Public Key Deserialization
+def deserialize_x25519_public_key(
+    key_bytes: bytes,
+) -> x25519.X25519PublicKey:
+
+    if not isinstance(key_bytes, bytes):
+        raise TypeError("key_bytes must be bytes")
+
+    if len(key_bytes) != 32:
+        raise ValueError("X25519 public key must be 32 bytes")
+
+    return x25519.X25519PublicKey.from_public_bytes(
+        key_bytes
+    )
+
+
+# X25519 Private Key Deserialization
+def deserialize_x25519_private_key(
+    key_bytes: bytes,
+) -> x25519.X25519PrivateKey:
+
+    if not isinstance(key_bytes, bytes):
+        raise TypeError("key_bytes must be bytes")
+
+    if len(key_bytes) != 32:
+        raise ValueError("X25519 private key must be 32 bytes")
+
+    return x25519.X25519PrivateKey.from_private_bytes(
+        key_bytes
+    )
+
+
+# Ed25519 Public Key Deserialization
+def deserialize_ed25519_public_key(
+    key_bytes: bytes,
+) -> ed25519.Ed25519PublicKey:
+
+    if not isinstance(key_bytes, bytes):
+        raise TypeError("key_bytes must be bytes")
+
+    if len(key_bytes) != 32:
+        raise ValueError("Ed25519 public key must be 32 bytes")
+
+    return ed25519.Ed25519PublicKey.from_public_bytes(
+        key_bytes
+    )
+
+
+# Ed25519 Private Key Deserialization
+def deserialize_ed25519_private_key(
+    key_bytes: bytes,
+) -> ed25519.Ed25519PrivateKey:
+
+    if not isinstance(key_bytes, bytes):
+        raise TypeError("key_bytes must be bytes")
+
+    if len(key_bytes) != 32:
+        raise ValueError("Ed25519 private key must be 32 bytes")
+
+    return ed25519.Ed25519PrivateKey.from_private_bytes(
+        key_bytes
+    )
