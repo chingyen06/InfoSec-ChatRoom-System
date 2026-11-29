@@ -28,7 +28,15 @@ docker compose down
 docker compose down -v
 ```
 
-`down -v` 會一併刪除資料庫資料。
+`down -v` 會一併刪除資料庫資料。資料表結構變更後須執行 `docker compose down -v` 重建，見 [docs/DATABASE.md](docs/DATABASE.md)。
+
+## 測試
+
+```powershell
+docker compose run --rm --no-deps server sh -c "pip install -q -r tests/server/requirements.txt && python -m pytest tests/server -q"
+```
+
+測試會寫入目前 `.env` 指定的資料庫，建議使用獨立的 compose project 名稱（`docker compose -p chattest ...`）。
 
 ## 目錄
 
@@ -38,5 +46,7 @@ docker compose down -v
 | `server/app/models.py` | 資料表定義 |
 | `server/app/schemas.py` | 請求與回應格式 |
 | `server/app/auth.py`、`security.py` | 註冊登入、密碼雜湊、JWT |
+| `server/app/devices.py` | 裝置註冊、公鑰查詢、撤銷 |
 | `server/app/messages.py`、`connections.py` | 訊息儲存與連線管理 |
-| `docs/API.md` | API 規格 |
+| `tests/server/` | Server 整合測試 |
+| `docs/API.md`、`docs/DATABASE.md` | API 規格與資料庫結構 |
