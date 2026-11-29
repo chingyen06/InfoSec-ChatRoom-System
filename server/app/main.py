@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 from app import models  # noqa: F401
-from app.api import auth, health, messages
+from app.api import auth, devices, health, messages
 from app.database import Base, database
 
 DESCRIPTION = """
@@ -13,30 +13,33 @@ DESCRIPTION = """
 ## 認證
 `POST /login` 取得 JWT 後，以 `Authorization: Bearer <token>` 呼叫需認證的端點。
 
-## WebSocket：`/ws?token=<token>`
-OpenAPI 不描述 WebSocket，格式如下。
+## WebSocket：`/ws?token=<token>&device_id=<uuid>`
+OpenAPI 不描述 WebSocket，格式如下。`device_id` 為已註冊且有效的裝置，端對端加密訊息（`version` 2）必須帶入。
 
 Client 傳送：
 
 ```json
-{ "recipient_id": "<uuid>", "ciphertext": "<string>", "nonce": null }
+{ "v": 1, "type": "message",
+  "data": { "version": 2, "recipient_id": "<uuid>", "recipient_device_id": "<uuid>",
+            "ciphertext": "<base64>", "nonce": "<base64>", "sequence": 1, "signature": "<base64>" } }
 ```
 
-Server 推送給收件人與傳送者的所有連線：
+`type` 為 `message` 或 `key_exchange`。Phase 1 的扁平格式 `{"recipient_id", "ciphertext", "nonce"}` 仍可使用。
+
+Server 推送給收件人（指定 `recipient_device_id` 時僅該裝置）與傳送者的所有連線：
 
 ```json
-{ "id": "<uuid>", "sender_id": "<uuid>", "recipient_id": "<uuid>",
-  "ciphertext": "<string>", "nonce": null, "created_at": "<iso8601>" }
+{ "v": 1, "type": "message", "data": { "id": "<uuid>", "sender_device_id": "<uuid>", "...": "..." } }
 ```
 
-- token 無效：以 close code `4401` 關閉連線。
-- 格式錯誤：回 `{"error": "invalid message"}`。
-- 收件人不存在：回 `{"error": "recipient not found"}`。
+- token 無效：close code `4401`；裝置無效或已撤銷：close code `4403`。
+- 錯誤：`{"v": 1, "type": "error", "code": "<code>", "detail": "<訊息>"}`，code 見 docs/API.md。
 """
 
 TAGS = [
     {"name": "health", "description": "服務與資料庫狀態"},
     {"name": "auth", "description": "註冊、登入與使用者查詢"},
+    {"name": "devices", "description": "裝置註冊、公鑰查詢與撤銷"},
     {"name": "messages", "description": "歷史訊息查詢"},
 ]
 
@@ -76,6 +79,7 @@ app = FastAPI(
 )
 app.include_router(health.router)
 app.include_router(auth.router)
+app.include_router(devices.router)
 app.include_router(messages.router)
 
 
