@@ -54,8 +54,9 @@ python -m unittest discover -s tests/client -v # 執行客戶端測試
 | 路徑 | 說明 |
 |---|---|
 | `client/ui/`、`client/application/` | 畫面與應用流程，目前為骨架 |
-| `client/domain/`、`client/transport/` | 客戶端模型與通訊介面，目前為骨架 |
-| `client/storage/` | 本地 SQLite schema、連線與版本升級 |
+| `client/domain/` | 帳號範圍與訊息信封模型 |
+| `client/transport/` | 通訊介面，目前為骨架 |
+| `client/storage/` | 本地 SQLite schema、版本升級與訊息儲存 |
 | `client/integrations/` | 其他成員模組的 adapters，目前為骨架 |
 | `client/config.py`、`client/logging_config.py` | 客戶端獨立設定與安全事件日誌 |
 | `tests/client/` | 客戶端設定、啟動、日誌與資料庫測試 |
