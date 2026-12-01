@@ -38,10 +38,28 @@ docker compose run --rm --no-deps server sh -c "pip install -q -r tests/server/r
 
 測試會寫入目前 `.env` 指定的資料庫，建議使用獨立的 compose project 名稱（`docker compose -p chattest ...`）。
 
+## 客戶端
+
+需要 Python 3.12+，從專案根目錄執行。目前僅有啟動骨架，尚未接上聊天介面。
+
+```powershell
+python -m client --check-config              # 檢查設定
+python -m client                             # 建立或升級本地 SQLite 資料庫
+python -m client --help                      # 查看設定參數
+python -m unittest discover -s tests/client -v # 執行客戶端測試
+```
+
 ## 目錄
 
 | 路徑 | 說明 |
 |---|---|
+| `client/ui/`、`client/application/` | 畫面與應用流程，目前為骨架 |
+| `client/domain/` | 帳號範圍與訊息信封模型 |
+| `client/transport/` | 通訊介面，目前為骨架 |
+| `client/storage/` | 本地 SQLite schema、版本升級與訊息儲存 |
+| `client/integrations/` | 其他成員模組的 adapters，目前為骨架 |
+| `client/config.py`、`client/logging_config.py` | 客戶端獨立設定與安全事件日誌 |
+| `tests/client/` | 客戶端設定、啟動、日誌與資料庫測試 |
 | `server/app/api/` | REST 與 WebSocket 路由 |
 | `server/app/models.py` | 資料表定義 |
 | `server/app/schemas.py` | 請求與回應格式 |

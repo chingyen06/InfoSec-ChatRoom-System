@@ -1,1 +1,1 @@
-"""Client package for InfoSec-ChatRoom-System."""
+"""Client application, independent of the server and its configuration."""
