@@ -63,6 +63,8 @@ class SyncManager:
             checkpoint.is_complete_history if checkpoint is not None else True
         )
         completed = False
+        # dict as an insertion-ordered set: O(1) membership even for very large syncs.
+        extensions_divergent: dict[uuid.UUID, None] = {}
 
         for _ in range(budget):
             page = self._remote_source.fetch_page(
@@ -70,10 +72,15 @@ class SyncManager:
                 cursor=current_cursor,
                 limit=self._page_size,
             )
+            if not isinstance(page, RemoteMessagePage):
+                raise SyncError("RemoteMessageSource returned a non-RemoteMessagePage object")
             pages_fetched += 1
             is_complete_history = is_complete_history and page.is_complete_history
 
-            for msg in page.messages:
+            # RemoteMessagePage materializes messages into a tuple, so the same items are
+            # validated here and imported below (a generator cannot be silently exhausted).
+            page_messages = page.messages
+            for msg in page_messages:
                 if not isinstance(msg, MessageRecord):
                     raise SyncError("Remote source returned non-MessageRecord item")
                 if not msg.belongs_to(account.account_id):
@@ -81,8 +88,13 @@ class SyncManager:
                         f"Remote message {msg.id} does not belong to account {account.account_id}"
                     )
 
-            if page.has_more and page.next_cursor == current_cursor:
+            if page.has_more and (page.next_cursor is None or page.next_cursor == current_cursor):
                 raise SyncError("RemoteMessageSource returned non-advancing cursor with has_more=True")
+
+            page_messages, divergent = self._reconcile_extension_drift(
+                account.account_id, page_messages
+            )
+            extensions_divergent.update(dict.fromkeys(divergent))
 
             next_checkpoint = SyncCheckpoint(
                 owner_id=account.account_id,
@@ -93,7 +105,7 @@ class SyncManager:
             )
             batch_result = self._repository.import_messages_atomic(
                 account.account_id,
-                page.messages,
+                page_messages,
                 dry_run=False,
                 checkpoint=next_checkpoint,
             )
@@ -116,7 +128,54 @@ class SyncManager:
             final_cursor=current_cursor,
             completed=completed,
             is_complete_history=is_complete_history,
+            extensions_divergent=tuple(extensions_divergent),
         )
+
+    def _reconcile_extension_drift(
+        self,
+        owner_id: uuid.UUID,
+        messages: tuple[MessageRecord, ...],
+    ) -> tuple[tuple[MessageRecord, ...], tuple[uuid.UUID, ...]]:
+        """Keep the local copy when a remote message differs from it only in `extensions`.
+
+        `extensions` exists to carry fields the backend adds later (e.g. a new `device_id`
+        column on MessageOut). Without this step, a legitimate backend schema addition would
+        make every already-synced message a MessageConflictError; because the recent-100
+        endpoint keeps returning those messages, sync for that peer would fail forever.
+
+        Differences in any core field (sender/recipient/ciphertext/nonce/created_at) are NOT
+        reconciled here and still surface as MessageConflictError from the repository. Nor
+        are IDs the page itself contradicts (two remote copies that differ in any way): those
+        are left untouched so the repository reports a duplicate_in_batch conflict.
+        """
+        if not messages:
+            return messages, ()
+
+        first_remote: dict[uuid.UUID, MessageRecord] = {}
+        self_inconsistent: set[uuid.UUID] = set()
+        for msg in messages:
+            previous = first_remote.setdefault(msg.id, msg)
+            if previous is not msg and not previous.content_equals(msg):
+                self_inconsistent.add(msg.id)
+
+        existing = self._repository.get_messages_by_ids(owner_id, list(first_remote))
+        if not existing:
+            return messages, ()
+
+        reconciled: list[MessageRecord] = []
+        divergent: dict[uuid.UUID, None] = {}
+        for msg in messages:
+            local = existing.get(msg.id)
+            if (
+                local is not None
+                and msg.id not in self_inconsistent
+                and local.differing_fields(msg) == ("extensions",)
+            ):
+                reconciled.append(local)
+                divergent[msg.id] = None
+            else:
+                reconciled.append(msg)
+        return tuple(reconciled), tuple(divergent)
 
 
 class RecentMessagesOnlySource:

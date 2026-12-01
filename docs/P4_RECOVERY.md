@@ -21,13 +21,15 @@
   - 使用 AES-256-GCM 搭配 256-bit 備份專用金鑰與每次隨機 12-byte nonce。
   - 以確定性編碼的 header 作為 AAD 驗證，保留完整 16-byte GCM authentication tag。
   - 採用同目錄暫存檔 + `fsync` + `os.replace` 原子替換寫入；解密後的完整快照不會寫入暫存檔。
-  - 強制路徑安全檢查（禁止絕對路徑與 `..` 穿越）、檔案大小上限與訊息筆數上限。
+  - 強制路徑安全檢查、檔案大小上限與訊息筆數上限。`LocalFileBackupStorage` 的 `backup_ref` 採白名單：必須是**單一扁平檔名**（不支援子目錄），1–128 字元、僅限小寫 `[a-z0-9._-]`、不得以 `.` 開頭或結尾，並拒絕 Windows 保留裝置名（`con`、`nul`、`com1`、`lpt1`… 含加副檔名形式）。藉此排除路徑穿越、磁碟機／UNC 路徑、NTFS 替代資料流（`x.enc:ads`）與 Windows 檔名別名（`x.enc.`、`x.enc `、大小寫）。讀取時只接受硬連結數為 1 的一般檔案（拒絕 symlink、junction、硬連結、目錄、FIFO），以 `O_NOFOLLOW`／`O_NONBLOCK`（POSIX）開檔，並以 `lstat`／`fstat` 比對偵測檢查與開檔之間的檔案替換。`backup_ref` 不支援子目錄，`base_dir` 若在建構後被刪除，下次寫入會自動重建。
 - **同裝置恢復與請求狀態管理（`client/recovery/recovery.py`）**：
   - 依序驗證檔案大小 → envelope 格式與版本 → 取得對應金鑰 → AEAD 解密驗證 → 檢查 owner 與全部訊息 → 去重／衝突檢查 → 單一交易匯入。
   - 支援 `dry_run=True` 不改動資料庫；重複恢復具冪等性；不刪除本地原有但備份未收錄的訊息。
   - 區分 `SAME_DEVICE` 與 `CROSS_DEVICE` 流程；未接上正式 P3 `RecoveryAuthorizer` 時，跨裝置請求永遠無法進入 `AUTHORIZED`。
 - **同步核心（`client/recovery/sync.py`）**：
-  - `SyncManager` 支援分頁抓取、重複頁跳過、錯誤中斷不推進 checkpoint、單一交易提交頁面與 checkpoint。
+  - `SyncManager` 支援分頁抓取、重疊頁面訊息去重、錯誤中斷不推進 checkpoint、單一交易提交頁面與 checkpoint。
+  - `RemoteMessagePage` 會將 `messages` 實體化為 tuple（避免 generator 被驗證步驟耗盡而靜默遺失訊息），並驗證 `next_cursor`、`has_more`、`is_complete_history` 型別；`has_more=True` 卻沒有可前進的 `next_cursor` 時拋出 `SyncError`。
+  - 後端新增 `MessageOut` 欄位時（例如 `device_id`），已同步訊息若**只有 `extensions` 不同**，同步會保留本地版本並把 ID 記錄於 `SyncResult.extensions_divergent`，不會中止同步；新訊息則完整保存新欄位。核心欄位（sender／recipient／ciphertext／nonce／created_at）不同仍視為衝突並整批拒絕。
   - 另提供 `RecentMessagesOnlySource` 對應目前後端 `GET /messages?peer_id=<uuid>` 行為，明確標示 `is_complete_history=False`（僅取得最近訊息，非完整歷史同步）。
 - **獨立測試與 CLI Demo（`tests/recovery/`、`client/recovery/cli.py`）**：
   - 提供 `python -m client.recovery.cli demo` 單機示範與完整正／負向自動化測試。
@@ -161,7 +163,7 @@ req, restore_result = request_mgr.execute_same_device_restore(
 
 - `RecoveryError`（基底例外）
   - `ValidationError` / `AccountScopeError`：UUID、時間格式、extensions 或帳號歸屬不合法。
-  - `BackupFormatError`：無效 JSON／Base64、欄位增減、未知版本、截斷或 payload 結構異常。
+  - `BackupFormatError`：無效 JSON／Base64、欄位增減、未知版本、截斷或 payload 結構異常（含 envelope header 或解密後 payload 外層的超長整數、過深巢狀、超出範圍的時間、不合法 `key_id` 等惡意輸入；解析時不會漏出 `ValueError`／`RecursionError`／`OverflowError`）。解密後 payload **內個別訊息**的欄位錯誤（例如訊息 `created_at` 超出範圍、`extensions` 巢狀過深、含孤立 surrogate 的字串）以 `ValidationError` 回報（訊息會標明 index）。
   - `BackupLimitError`：超過檔案大小或訊息筆數上限。
   - `BackupKeyError`：未設定 `BackupKeyProvider`、找不到 `key_id` 或金鑰長度非 32 bytes。
   - `BackupCryptoError`：GCM tag 驗證失敗（金鑰錯誤、header／nonce／密文／tag 任一遭竄改）。

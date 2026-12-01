@@ -182,8 +182,11 @@ class RecoveryManager:
     ) -> list[MessageRecord]:
         try:
             payload = json.loads(plaintext.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BackupFormatError(f"Decrypted backup payload is not valid UTF-8 JSON: {exc}") from exc
+        except (ValueError, RecursionError) as exc:
+            # ValueError covers UnicodeDecodeError, JSONDecodeError, and int-digit-limit errors.
+            raise BackupFormatError(
+                f"Decrypted backup payload is not valid UTF-8 JSON: {type(exc).__name__}"
+            ) from exc
 
         if not isinstance(payload, dict):
             raise BackupFormatError("Decrypted backup payload must be a JSON object")
