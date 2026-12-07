@@ -50,3 +50,15 @@ SERVER_METADATA_FIELDS = frozenset({
     "id",
     "created_at",
 })
+
+# Cryptographic Domain Separation
+AAD_DOMAIN = (
+    b"InfoSec-ChatRoom/v2/message/aad\x00"
+)
+
+SIGNATURE_DOMAIN = (
+    b"InfoSec-ChatRoom/v2/message/signature\x00"
+)
+
+# Signature Input Encoding
+AAD_LENGTH_BYTES = 4

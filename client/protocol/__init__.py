@@ -26,10 +26,20 @@ from .errors import (
     DuplicateJSONKeyError,
 )
 
+from .aad import build_aad
+
+from .signing import (
+    build_signature_input,
+    build_envelope_signature_input,
+)
 
 __all__ = [
     "AuthenticatedHeader",
     "SecureMessageEnvelope",
+    
+    "build_aad",
+    "build_signature_input",
+    "build_envelope_signature_input",
 
     "canonical_json_bytes",
     "strict_json_loads",
