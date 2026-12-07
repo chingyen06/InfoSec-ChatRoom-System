@@ -3,6 +3,15 @@ from .envelope import (
     SecureMessageEnvelope,
 )
 
+from .canonical import (
+    canonical_json_bytes,
+    strict_json_loads,
+    canonical_header_bytes,
+    canonical_envelope_bytes,
+    parse_envelope_json,
+    parse_receive_frame_json,
+)
+
 from .errors import (
     ProtocolError,
     EnvelopeValidationError,
@@ -11,12 +20,23 @@ from .errors import (
     MissingFieldError,
     UnexpectedFieldError,
     InvalidFieldError,
+
+    CanonicalEncodingError,
+    InvalidJSONError,
+    DuplicateJSONKeyError,
 )
 
 
 __all__ = [
     "AuthenticatedHeader",
     "SecureMessageEnvelope",
+
+    "canonical_json_bytes",
+    "strict_json_loads",
+    "canonical_header_bytes",
+    "canonical_envelope_bytes",
+    "parse_envelope_json",
+    "parse_receive_frame_json",
 
     "ProtocolError",
     "EnvelopeValidationError",
@@ -25,4 +45,8 @@ __all__ = [
     "MissingFieldError",
     "UnexpectedFieldError",
     "InvalidFieldError",
+
+    "CanonicalEncodingError",
+    "InvalidJSONError",
+    "DuplicateJSONKeyError",
 ]

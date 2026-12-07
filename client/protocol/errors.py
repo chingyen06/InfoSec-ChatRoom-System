@@ -24,3 +24,14 @@ class UnexpectedFieldError(EnvelopeValidationError):
 
 class InvalidFieldError(EnvelopeValidationError):
     """Invalid field type, format or value."""
+
+class CanonicalEncodingError(ProtocolError):
+    """Data cannot be encoded in canonical form."""
+
+
+class InvalidJSONError(ProtocolError):
+    """Invalid or unsupported JSON input."""
+
+
+class DuplicateJSONKeyError(InvalidJSONError):
+    """JSON contains duplicate object keys."""
