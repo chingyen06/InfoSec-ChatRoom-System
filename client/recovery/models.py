@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from client.recovery.errors import BackupFormatError, ValidationError
+from client.recovery.errors import BackupFormatError, RecoveryError, ValidationError
 
 BACKUP_FORMAT_VERSION = 1
 BACKUP_ALGORITHM = "AES-256-GCM"
@@ -21,6 +21,7 @@ AAD_DOMAIN_PREFIX = b"InfoSec-ChatRoom/P4/BackupHeader/v1\n"
 NONCE_LENGTH = 12
 TAG_LENGTH = 16
 KEY_LENGTH = 32
+_MAX_KEY_ID_LENGTH = 256
 
 _ENVELOPE_KEYS = frozenset(
     {
@@ -84,7 +85,12 @@ def normalize_timestamp(value: Any, field_name: str = "created_at") -> datetime:
 
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValidationError(f"{field_name} must include timezone information")
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        # e.g. "0001-01-01T00:00:00+01:00" or "9999-12-31T23:59:59-01:00" fall outside
+        # datetime's range once shifted to UTC.
+        raise ValidationError(f"{field_name} is out of the representable UTC range: {value!r}") from exc
 
 
 def format_timestamp_utc(dt: datetime) -> str:
@@ -97,13 +103,24 @@ def canonical_json_str(obj: Any) -> str:
     """Serialize an object to deterministic canonical JSON (disallowing NaN/Infinity)."""
     try:
         return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ValidationError(f"Object is not valid canonical JSON: {exc}") from exc
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
     """Encode canonical JSON as UTF-8 bytes."""
-    return canonical_json_str(obj).encode("utf-8")
+    try:
+        return canonical_json_str(obj).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # Lone surrogates (e.g. "\ud800") survive json.dumps but cannot be UTF-8 encoded.
+        raise ValidationError(f"Object contains text that cannot be encoded as UTF-8: {exc}") from exc
+
+
+def _require_utf8_encodable(value: str, field_name: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(f"{field_name} contains text that cannot be encoded as UTF-8") from exc
 
 
 def normalize_extensions(value: Any) -> dict[str, Any]:
@@ -116,10 +133,17 @@ def normalize_extensions(value: Any) -> dict[str, Any]:
     for k, v in value.items():
         if not isinstance(k, str):
             raise ValidationError("extensions keys must be strings")
-        cleaned[k] = copy.deepcopy(v)
-    # Round-trip through canonical JSON to reject NaN, Infinity, or non-JSON types.
-    canonical = canonical_json_str(cleaned)
-    parsed = json.loads(canonical)
+        try:
+            cleaned[k] = copy.deepcopy(v)
+        except RecursionError as exc:
+            raise ValidationError("extensions value is nested too deeply") from exc
+    # Round-trip through canonical UTF-8 JSON to reject NaN, Infinity, non-JSON types, and
+    # lone surrogates.
+    canonical = canonical_json_bytes(cleaned)
+    try:
+        parsed = json.loads(canonical)
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError(f"extensions could not be round-tripped as JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValidationError("extensions must serialize to a JSON object")
     return parsed
@@ -160,6 +184,11 @@ class MessageRecord:
             raise ValidationError("ciphertext must be a string")
         if self.nonce is not None and not isinstance(self.nonce, str):
             raise ValidationError("nonce must be a string or None")
+        # Reject lone surrogates (e.g. from JSON "\ud800") up front so dry-run validation and
+        # the real import/backup agree, instead of failing later at storage time.
+        _require_utf8_encodable(self.ciphertext, "ciphertext")
+        if self.nonce is not None:
+            _require_utf8_encodable(self.nonce, "nonce")
         object.__setattr__(self, "created_at", normalize_timestamp(self.created_at, "created_at"))
         object.__setattr__(self, "extensions", normalize_extensions(self.extensions))
 
@@ -289,7 +318,18 @@ class BackupHeader:
             raise BackupFormatError(str(exc)) from exc
         if not isinstance(self.key_id, str) or not self.key_id.strip():
             raise BackupFormatError("key_id must be a non-empty string")
-        object.__setattr__(self, "key_id", self.key_id.strip())
+        key_id = self.key_id.strip()
+        # key_id reaches the BackupKeyProvider before AEAD verification, so keep it a short,
+        # printable, UTF-8-encodable identifier.
+        if len(key_id) > _MAX_KEY_ID_LENGTH or not key_id.isprintable():
+            raise BackupFormatError(
+                f"key_id must be printable and at most {_MAX_KEY_ID_LENGTH} characters"
+            )
+        try:
+            key_id.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise BackupFormatError("key_id is not valid UTF-8 text") from exc
+        object.__setattr__(self, "key_id", key_id)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize header fields to a JSON-ready dictionary."""
@@ -365,14 +405,27 @@ class BackupEnvelope:
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> BackupEnvelope:
-        """Strictly parse and validate a backup envelope from raw bytes."""
+        """Strictly parse and validate a backup envelope from raw bytes.
+
+        The envelope is untrusted until AEAD verification succeeds, so every parsing or
+        validation failure must surface as BackupFormatError (a RecoveryError), never as a
+        bare ValueError / RecursionError / OverflowError / TypeError.
+        """
         if not isinstance(raw, (bytes, bytearray)) or len(raw) == 0:
             raise BackupFormatError("Backup data is empty")
         try:
-            text = bytes(raw).decode("utf-8")
-            obj = json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BackupFormatError(f"Backup envelope is not valid UTF-8 JSON: {exc}") from exc
+            return cls._from_bytes_unchecked(raw)
+        except RecoveryError:
+            raise
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            # ValueError covers UnicodeDecodeError, JSONDecodeError, and int-digit-limit errors;
+            # RecursionError covers deeply nested JSON such as b"[" * 200_000.
+            raise BackupFormatError(f"Backup envelope is malformed: {type(exc).__name__}") from exc
+
+    @classmethod
+    def _from_bytes_unchecked(cls, raw: bytes | bytearray) -> BackupEnvelope:
+        text = bytes(raw).decode("utf-8")
+        obj = json.loads(text)
 
         if not isinstance(obj, dict):
             raise BackupFormatError("Backup envelope must be a JSON object")
@@ -534,6 +587,23 @@ class RemoteMessagePage:
     has_more: bool
     is_complete_history: bool = True
 
+    def __post_init__(self) -> None:
+        # Materialize once: a generator/iterator would otherwise be exhausted by the first
+        # consumer (validation) and silently import nothing while the checkpoint advances.
+        if isinstance(self.messages, (str, bytes, Mapping)):
+            raise ValidationError("messages must be a sequence of MessageRecord")
+        try:
+            materialized = tuple(self.messages)
+        except TypeError as exc:
+            raise ValidationError("messages must be an iterable of MessageRecord") from exc
+        object.__setattr__(self, "messages", materialized)
+        if self.next_cursor is not None and not isinstance(self.next_cursor, str):
+            raise ValidationError("next_cursor must be a string or None")
+        if not isinstance(self.has_more, bool):
+            raise ValidationError("has_more must be a bool")
+        if not isinstance(self.is_complete_history, bool):
+            raise ValidationError("is_complete_history must be a bool")
+
 
 @dataclass(frozen=True)
 class SyncResult:
@@ -548,3 +618,6 @@ class SyncResult:
     final_cursor: str | None
     completed: bool
     is_complete_history: bool
+    # IDs whose remote copy differed from the local copy only in `extensions`; the local
+    # copy was kept (first-write-wins for extension metadata) instead of failing the sync.
+    extensions_divergent: tuple[uuid.UUID, ...] = ()
