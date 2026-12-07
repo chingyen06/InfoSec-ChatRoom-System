@@ -1,0 +1,52 @@
+from client.crypto.encryption import (
+    NONCE_LENGTH,
+    TAG_LENGTH,
+)
+from client.crypto.signature import SIGNATURE_LENGTH
+from client.security.replay_protection import (
+    MAX_SEQUENCE_NUMBER,
+)
+
+
+# Protocol Versions
+FRAME_VERSION = 1
+MESSAGE_VERSION = 2
+
+# Message Types
+MESSAGE_TYPE = "message"
+KEY_EXCHANGE_TYPE = "key_exchange"
+
+# Payload Limits
+MAX_CIPHERTEXT_CHARS = 65536
+MAX_CIPHERTEXT_BYTES = (
+    MAX_CIPHERTEXT_CHARS // 4
+) * 3
+
+MAX_PLAINTEXT_BYTES = (
+    MAX_CIPHERTEXT_BYTES - TAG_LENGTH
+)
+
+# Authenticated Header Fields
+HEADER_FIELDS = frozenset({
+    "type",
+    "version",
+    "session_id",
+    "sender_id",
+    "sender_device_id",
+    "recipient_id",
+    "recipient_device_id",
+    "sequence",
+})
+
+# Cryptographic Payload Fields
+PAYLOAD_FIELDS = frozenset({
+    "nonce",
+    "ciphertext",
+    "signature",
+})
+
+# Server-generated Metadata
+SERVER_METADATA_FIELDS = frozenset({
+    "id",
+    "created_at",
+})
