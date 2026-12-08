@@ -93,3 +93,26 @@ HANDSHAKE_TRANSCRIPT_DOMAIN = (
 )
 
 HANDSHAKE_LENGTH_BYTES = 4
+
+# Directional Session Key Derivation
+INITIATOR_ENCRYPTION_KEY_INFO = (
+    b"InfoSec-ChatRoom/v2/kdf/"
+    b"initiator-to-responder/encryption\x00"
+)
+
+RESPONDER_ENCRYPTION_KEY_INFO = (
+    b"InfoSec-ChatRoom/v2/kdf/"
+    b"responder-to-initiator/encryption\x00"
+)
+
+INITIATOR_CONFIRMATION_KEY_INFO = (
+    b"InfoSec-ChatRoom/v2/kdf/"
+    b"initiator/confirmation\x00"
+)
+
+RESPONDER_CONFIRMATION_KEY_INFO = (
+    b"InfoSec-ChatRoom/v2/kdf/"
+    b"responder/confirmation\x00"
+)
+
+CONFIRMATION_KEY_LENGTH = 32

@@ -93,3 +93,6 @@ class HandshakeStateError(HandshakeError):
 
 class KeyAgreementError(HandshakeError):
     """X25519 shared secret establishment failed."""
+
+class KeyDerivationError(HandshakeError):
+    """Directional session key derivation failed."""

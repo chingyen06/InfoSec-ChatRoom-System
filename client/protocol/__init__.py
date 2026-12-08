@@ -41,6 +41,8 @@ from .errors import (
     HandshakeIdentityError,
     HandshakeStateError,
     KeyAgreementError,
+
+    KeyDerivationError,
 )
 
 from .aad import build_aad
@@ -69,6 +71,14 @@ from .handshake import (
     verify_handshake_message,
     validate_handshake_identity,
     compute_transcript_hash,
+)
+
+from .session_keys import (
+    DirectionalSessionKeys,
+
+    derive_directional_session_keys,
+    install_directional_session_keys,
+    establish_session_keys,
 )
 
 __all__ = [
@@ -131,4 +141,12 @@ __all__ = [
     "HandshakeIdentityError",
     "HandshakeStateError",
     "KeyAgreementError",
+
+    "DirectionalSessionKeys",
+
+    "derive_directional_session_keys",
+    "install_directional_session_keys",
+    "establish_session_keys",
+
+    "KeyDerivationError",
 ]
