@@ -1,4 +1,4 @@
-import uuid
+﻿import uuid
 
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +29,21 @@ SEND_KEY = b"a" * 32
 
 RECEIVE_KEY = b"b" * 32
 
+def activate_test_session(session):
+    """
+    Test-only simulation of verified key confirmation.
+
+    Used exclusively for isolated session state tests.
+    """
+
+    owner = session._claim_confirmation(
+        send_key=SEND_KEY,
+        receive_key=RECEIVE_KEY,
+    )
+
+    session.mark_key_confirmation_complete(
+        owner=owner
+    )
 
 @pytest.fixture
 def identity():
@@ -58,10 +73,7 @@ def active_session(session):
         receive_key=RECEIVE_KEY,
     )
 
-    # Test-only simulation of completed
-    # cryptographic key confirmation.
-
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     return session
 
@@ -278,7 +290,7 @@ def test_valid_state_transitions(session):
         SessionState.CONFIRMING
     )
 
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     assert session.state == (
         SessionState.ACTIVE
@@ -295,7 +307,7 @@ def test_cannot_activate_pending_session(session):
 
     with pytest.raises(SessionStateError):
 
-        session.mark_key_confirmation_complete()
+        activate_test_session(session)
 
 
 def test_cannot_install_keys_before_negotiation(
@@ -533,7 +545,7 @@ def test_session_message_limit(identity):
         receive_key=RECEIVE_KEY,
     )
 
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     session.allocate_outgoing()
 
@@ -804,7 +816,7 @@ def test_receive_sequence_limit(identity):
         receive_key=RECEIVE_KEY,
     )
 
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     header = incoming_header(
         identity,
@@ -843,7 +855,7 @@ def test_session_expiration(
         receive_key=RECEIVE_KEY,
     )
 
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     monkeypatch.setattr(
         "client.protocol.session.time.monotonic",
@@ -885,7 +897,7 @@ def test_expiration_during_verification(
         receive_key=RECEIVE_KEY,
     )
 
-    session.mark_key_confirmation_complete()
+    activate_test_session(session)
 
     header = incoming_header(identity)
 
@@ -1134,7 +1146,7 @@ def test_independent_session_sequences(
             receive_key=RECEIVE_KEY,
         )
 
-        item.mark_key_confirmation_complete()
+        activate_test_session(item)
 
     header_a, _ = (
         session.allocate_outgoing()

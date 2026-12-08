@@ -257,6 +257,8 @@ class SecureSession:
         self._send_key: bytes | None = None
         self._receive_key: bytes | None = None
 
+        self._confirmation_owner: object | None = None
+
         self._sequence = SequenceGenerator()
 
         self._replay = ReplayProtection(
@@ -305,6 +307,8 @@ class SecureSession:
         self._send_key = None
 
         self._receive_key = None
+
+        self._confirmation_owner = None
 
     def _check_expiration_unlocked(self) -> None:
 
@@ -400,13 +404,15 @@ class SecureSession:
 
     def mark_key_confirmation_complete(
         self,
+        *,
+        owner: object | None = None,
     ) -> None:
         """
-        Transition to ACTIVE after the handshake
-        controller has verified key confirmation.
+        Activate a session through its assigned
+        confirmation controller.
 
-        This method does not verify confirmation
-        proofs itself.
+        The controller must verify the peer proof
+        before calling this method.
         """
 
         with self._lock:
@@ -416,12 +422,23 @@ class SecureSession:
             )
 
             if (
+                owner is None
+                or self._confirmation_owner is None
+                or owner is not self._confirmation_owner
+            ):
+                raise SessionStateError(
+                    "confirmation ownership required"
+                )
+
+            if (
                 self._send_key is None
                 or self._receive_key is None
             ):
                 raise SessionKeyError(
                     "session keys are unavailable"
                 )
+
+            self._confirmation_owner = None
 
             self._state = SessionState.ACTIVE
 
@@ -472,6 +489,41 @@ class SecureSession:
                 raise SessionKeyError(
                     "installed session keys do not match"
                 )
+
+    def _claim_confirmation(
+        self,
+        *,
+        send_key: bytes,
+        receive_key: bytes,
+    ) -> object:
+        """
+        Reserve confirmation ownership for exactly
+        one controller.
+
+        Internal protocol interface only.
+        """
+
+        with self._lock:
+
+            self._require_state_unlocked(
+                SessionState.CONFIRMING
+            )
+
+            if self._confirmation_owner is not None:
+                raise SessionStateError(
+                    "confirmation controller already assigned"
+                )
+
+            self.validate_confirmation_keys(
+                send_key=send_key,
+                receive_key=receive_key,
+            )
+
+            owner = object()
+
+            self._confirmation_owner = owner
+
+            return owner
 
     def allocate_outgoing(
         self,

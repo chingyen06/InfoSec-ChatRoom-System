@@ -441,12 +441,6 @@ class KeyConfirmationController:
                 "session must be confirming"
             )
 
-        session.validate_confirmation_keys(
-            send_key=keys.send_key,
-
-            receive_key=keys.receive_key,
-        )
-
         self._session = session
 
         self._identity = keys.identity
@@ -468,6 +462,11 @@ class KeyConfirmationController:
         self._finished = False
 
         self._lock = RLock()
+
+        self._owner = session._claim_confirmation(
+            send_key=keys.send_key,
+            receive_key=keys.receive_key,
+        )
 
     @property
     def finished(self) -> bool:
@@ -510,7 +509,11 @@ class KeyConfirmationController:
 
     def _complete_unlocked(self) -> None:
 
-        self._session.mark_key_confirmation_complete()
+        self._session.mark_key_confirmation_complete(
+            owner=self._owner
+        )
+
+        self._owner = None
 
         self._finished = True
 
@@ -519,6 +522,8 @@ class KeyConfirmationController:
     def _abort_unlocked(self) -> None:
 
         self._finished = True
+
+        self._owner = None
 
         self._clear_keys_unlocked()
 
