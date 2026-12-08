@@ -62,3 +62,12 @@ SIGNATURE_DOMAIN = (
 
 # Signature Input Encoding
 AAD_LENGTH_BYTES = 4
+
+# Session Management
+from client.crypto.encryption import KEY_LENGTH
+
+SESSION_KEY_LENGTH = KEY_LENGTH
+
+DEFAULT_SESSION_LIFETIME_SECONDS = 3600
+
+MAX_MESSAGES_PER_DIRECTION = 2**20

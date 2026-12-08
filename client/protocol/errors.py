@@ -35,3 +35,38 @@ class InvalidJSONError(ProtocolError):
 
 class DuplicateJSONKeyError(InvalidJSONError):
     """JSON contains duplicate object keys."""
+
+class SessionError(ProtocolError):
+    """Base exception for session management."""
+
+
+class SessionStateError(SessionError):
+    """Invalid session state or state transition."""
+
+
+class SessionExpiredError(SessionStateError):
+    """Session lifetime has expired."""
+
+
+class SessionIdentityError(SessionError):
+    """Invalid or mismatched session identity."""
+
+
+class SessionKeyError(SessionError):
+    """Invalid or unavailable session key."""
+
+
+class SessionLimitError(SessionError):
+    """Session message limit has been reached."""
+
+
+class SessionNotFoundError(SessionError):
+    """Requested session does not exist."""
+
+
+class DuplicateSessionError(SessionError):
+    """Session identifier is already registered."""
+
+
+class ReplayRejectedError(SessionError):
+    """Message sequence was rejected."""

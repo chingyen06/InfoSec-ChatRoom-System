@@ -24,6 +24,16 @@ from .errors import (
     CanonicalEncodingError,
     InvalidJSONError,
     DuplicateJSONKeyError,
+
+    SessionError,
+    SessionStateError,
+    SessionExpiredError,
+    SessionIdentityError,
+    SessionKeyError,
+    SessionLimitError,
+    SessionNotFoundError,
+    DuplicateSessionError,
+    ReplayRejectedError,
 )
 
 from .aad import build_aad
@@ -31,6 +41,14 @@ from .aad import build_aad
 from .signing import (
     build_signature_input,
     build_envelope_signature_input,
+)
+
+from .session import (
+    SessionRole,
+    SessionState,
+    SessionIdentity,
+    SecureSession,
+    SessionRegistry,
 )
 
 __all__ = [
@@ -59,4 +77,20 @@ __all__ = [
     "CanonicalEncodingError",
     "InvalidJSONError",
     "DuplicateJSONKeyError",
+
+    "SessionRole",
+    "SessionState",
+    "SessionIdentity",
+    "SecureSession",
+    "SessionRegistry",
+
+    "SessionError",
+    "SessionStateError",
+    "SessionExpiredError",
+    "SessionIdentityError",
+    "SessionKeyError",
+    "SessionLimitError",
+    "SessionNotFoundError",
+    "DuplicateSessionError",
+    "ReplayRejectedError",
 ]
