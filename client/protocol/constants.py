@@ -116,3 +116,18 @@ RESPONDER_CONFIRMATION_KEY_INFO = (
 )
 
 CONFIRMATION_KEY_LENGTH = 32
+
+# Mutual Key Confirmation
+CONFIRMATION_VERSION = HANDSHAKE_VERSION
+
+CONFIRMATION_TYPE = "confirmation"
+
+CONFIRMATION_PROOF_LENGTH = 32
+
+INITIATOR_CONFIRMATION_DOMAIN = (
+    b"InfoSec-ChatRoom/v2/confirmation/initiator\x00"
+)
+
+RESPONDER_CONFIRMATION_DOMAIN = (
+    b"InfoSec-ChatRoom/v2/confirmation/responder\x00"
+)

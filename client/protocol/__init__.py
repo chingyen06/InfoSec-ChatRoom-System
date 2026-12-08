@@ -43,6 +43,12 @@ from .errors import (
     KeyAgreementError,
 
     KeyDerivationError,
+
+    ConfirmationError,
+    ConfirmationValidationError,
+    ConfirmationAuthenticationError,
+    ConfirmationIdentityError,
+    ConfirmationStateError,
 )
 
 from .aad import build_aad
@@ -79,6 +85,15 @@ from .session_keys import (
     derive_directional_session_keys,
     install_directional_session_keys,
     establish_session_keys,
+)
+
+from .confirmation import (
+    ConfirmationMessage,
+    KeyConfirmationController,
+
+    build_confirmation_input,
+    generate_confirmation_proof,
+    verify_confirmation_proof,
 )
 
 __all__ = [
@@ -149,4 +164,17 @@ __all__ = [
     "establish_session_keys",
 
     "KeyDerivationError",
+
+    "ConfirmationMessage",
+    "KeyConfirmationController",
+
+    "build_confirmation_input",
+    "generate_confirmation_proof",
+    "verify_confirmation_proof",
+
+    "ConfirmationError",
+    "ConfirmationValidationError",
+    "ConfirmationAuthenticationError",
+    "ConfirmationIdentityError",
+    "ConfirmationStateError",
 ]

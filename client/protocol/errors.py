@@ -94,5 +94,26 @@ class HandshakeStateError(HandshakeError):
 class KeyAgreementError(HandshakeError):
     """X25519 shared secret establishment failed."""
 
+
 class KeyDerivationError(HandshakeError):
     """Directional session key derivation failed."""
+
+
+class ConfirmationError(HandshakeError):
+    """Base exception for key confirmation."""
+
+
+class ConfirmationValidationError(ConfirmationError):
+    """Invalid confirmation message or key material."""
+
+
+class ConfirmationAuthenticationError(ConfirmationError):
+    """Key confirmation proof verification failed."""
+
+
+class ConfirmationIdentityError(ConfirmationError):
+    """Confirmation identity or transcript mismatch."""
+
+
+class ConfirmationStateError(ConfirmationError):
+    """Invalid key confirmation state."""

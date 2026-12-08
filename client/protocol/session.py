@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import uuid
+import hmac
 
 from dataclasses import dataclass
 from enum import Enum
@@ -423,6 +424,54 @@ class SecureSession:
                 )
 
             self._state = SessionState.ACTIVE
+
+    def validate_confirmation_keys(
+        self,
+        *,
+        send_key: bytes,
+        receive_key: bytes,
+    ) -> None:
+        """
+        Ensure the confirmation controller is bound
+        to the encryption keys installed in this session.
+        """
+
+        with self._lock:
+
+            self._require_state_unlocked(
+                SessionState.CONFIRMING
+            )
+
+            if (
+                self._send_key is None
+                or self._receive_key is None
+            ):
+                raise SessionKeyError(
+                    "session keys are unavailable"
+                )
+
+            if (
+                type(send_key) is not bytes
+                or type(receive_key) is not bytes
+            ):
+                raise SessionKeyError(
+                    "invalid confirmation key context"
+                )
+
+            send_matches = hmac.compare_digest(
+                self._send_key,
+                send_key,
+            )
+
+            receive_matches = hmac.compare_digest(
+                self._receive_key,
+                receive_key,
+            )
+
+            if not (send_matches and receive_matches):
+                raise SessionKeyError(
+                    "installed session keys do not match"
+                )
 
     def allocate_outgoing(
         self,
