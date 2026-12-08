@@ -34,6 +34,13 @@ from .errors import (
     SessionNotFoundError,
     DuplicateSessionError,
     ReplayRejectedError,
+
+    HandshakeError,
+    HandshakeValidationError,
+    HandshakeAuthenticationError,
+    HandshakeIdentityError,
+    HandshakeStateError,
+    KeyAgreementError,
 )
 
 from .aad import build_aad
@@ -49,6 +56,19 @@ from .session import (
     SessionIdentity,
     SecureSession,
     SessionRegistry,
+)
+
+from .handshake import (
+    HandshakeMessage,
+    HandshakeResult,
+    InitiatorHandshake,
+    respond_to_handshake,
+
+    build_handshake_signature_input,
+    sign_handshake_message,
+    verify_handshake_message,
+    validate_handshake_identity,
+    compute_transcript_hash,
 )
 
 __all__ = [
@@ -93,4 +113,22 @@ __all__ = [
     "SessionNotFoundError",
     "DuplicateSessionError",
     "ReplayRejectedError",
+
+    "HandshakeMessage",
+    "HandshakeResult",
+    "InitiatorHandshake",
+    "respond_to_handshake",
+
+    "build_handshake_signature_input",
+    "sign_handshake_message",
+    "verify_handshake_message",
+    "validate_handshake_identity",
+    "compute_transcript_hash",
+
+    "HandshakeError",
+    "HandshakeValidationError",
+    "HandshakeAuthenticationError",
+    "HandshakeIdentityError",
+    "HandshakeStateError",
+    "KeyAgreementError",
 ]

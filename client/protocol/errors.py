@@ -70,3 +70,26 @@ class DuplicateSessionError(SessionError):
 
 class ReplayRejectedError(SessionError):
     """Message sequence was rejected."""
+
+class HandshakeError(ProtocolError):
+    """Base exception for authenticated key exchange."""
+
+
+class HandshakeValidationError(HandshakeError):
+    """Invalid handshake message."""
+
+
+class HandshakeAuthenticationError(HandshakeError):
+    """Handshake signature verification failed."""
+
+
+class HandshakeIdentityError(HandshakeError):
+    """Handshake identity or transcript mismatch."""
+
+
+class HandshakeStateError(HandshakeError):
+    """Invalid handshake operation or state."""
+
+
+class KeyAgreementError(HandshakeError):
+    """X25519 shared secret establishment failed."""
