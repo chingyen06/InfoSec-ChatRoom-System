@@ -133,3 +133,15 @@ class InvalidPlaintextError(SecureMessagingError):
 
 class InvalidSigningKeyError(SecureMessagingError):
     """Invalid message signing key."""
+
+
+class MessageDecryptionError(SecureMessagingError):
+    """Secure message decryption failed."""
+
+
+class MessageAuthenticationError(MessageDecryptionError):
+    """Message signature or authentication tag is invalid."""
+
+
+class InvalidVerificationKeyError(SecureMessagingError):
+    """Invalid Ed25519 verification public key."""

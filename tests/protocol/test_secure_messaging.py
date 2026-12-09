@@ -62,6 +62,31 @@ from client.protocol.constants import (
 
 from client.protocol import secure_messaging
 
+from dataclasses import replace
+
+from client.crypto.signature import (
+    sign_message,
+)
+
+from client.protocol import (
+    decrypt_secure_message,
+    decrypt_secure_receive_frame,
+
+    build_signature_input,
+
+    MessageDecryptionError,
+    MessageAuthenticationError,
+    InvalidVerificationKeyError,
+
+    SessionIdentityError,
+    ReplayRejectedError,
+
+    InvalidFieldError,
+    UnsupportedVersionError,
+    DuplicateJSONKeyError,
+    ProtocolError,
+)
+
 
 def establish_test_sessions(
     *,
@@ -236,41 +261,19 @@ def decrypt_for_test(
     envelope,
 ):
     """
-    Test-only receiver implementation.
-
-    Production decryption will be added
-    in Phase 2-3-2.
+    Compatibility helper for existing
+    encryption integration tests.
     """
 
-    key = receiver.prepare_incoming(
-        envelope.header
-    )
+    return decrypt_secure_message(
+        session=receiver,
 
-    assert verify_signature(
-        sender_public_key,
-
-        build_envelope_signature_input(
-            envelope
+        trusted_signing_public_key=(
+            sender_public_key
         ),
 
-        envelope.signature,
+        envelope=envelope,
     )
-
-    plaintext = decrypt_message(
-        key,
-
-        envelope.nonce,
-
-        envelope.ciphertext,
-
-        build_aad(envelope.header),
-    )
-
-    receiver.commit_incoming(
-        envelope.header
-    )
-
-    return plaintext
 
 # ==============================
 # Encryption Correctness
@@ -1190,4 +1193,1309 @@ def test_frame_creation_consumes_one_sequence(
     )
 
     assert envelope.header.sequence == 2
+
+# ==============================
+# Decryption Test Helpers
+# ==============================
+
+def decrypt_for_bob(
+    context,
+    envelope,
+):
+
+    return decrypt_secure_message(
+        session=context["bob"],
+
+        trusted_signing_public_key=(
+            context["alice_public"]
+        ),
+
+        envelope=envelope,
+    )
+
+
+def flip_first_byte(value: bytes) -> bytes:
+
+    return (
+        bytes([value[0] ^ 1])
+        + value[1:]
+    )
+
+
+def make_server_receive_frame(
+    envelope,
+):
+
+    return {
+        "v": 1,
+
+        "type": "message",
+
+        "data": {
+            **envelope.to_dict(),
+
+            "id": str(uuid.uuid4()),
+
+            "created_at": (
+                "2026-01-01T00:00:00Z"
+            ),
+        },
+    }
+
+# ==============================
+# Decryption Correctness
+# ==============================
+
+@pytest.mark.parametrize(
+    "plaintext",
+    [
+        b"",
+        b"Hello Bob",
+        "繁體中文安全訊息".encode("utf-8"),
+        bytes(range(256)),
+        b"x" * MAX_PLAINTEXT_BYTES,
+    ],
+)
+def test_decryption_round_trip(
+    established,
+    plaintext,
+):
+
+    envelope = encrypt_from_alice(
+        established,
+        plaintext,
+    )
+
+    recovered = decrypt_for_bob(
+        established,
+        envelope,
+    )
+
+    assert type(recovered) is bytes
+
+    assert recovered == plaintext
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+
+def test_production_encryption_independent_decryption(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established,
+        b"Independent verification",
+    )
+
+    receiver = established["bob"]
+
+    key = receiver.prepare_incoming(
+        envelope.header
+    )
+
+    assert verify_signature(
+        established["alice_public"],
+
+        build_envelope_signature_input(
+            envelope
+        ),
+
+        envelope.signature,
+    )
+
+    recovered = decrypt_message(
+        key,
+
+        envelope.nonce,
+
+        envelope.ciphertext,
+
+        build_aad(envelope.header),
+    )
+
+    receiver.commit_incoming(
+        envelope.header
+    )
+
+    assert recovered == (
+        b"Independent verification"
+    )
+
+
+def test_decryption_updates_replay_state(
+    established,
+):
+
+    bob = established["bob"]
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    assert bob.highest_received_sequence == 0
+
+    decrypt_for_bob(
+        established,
+        envelope,
+    )
+
+    assert bob.highest_received_sequence == 1
+
+
+def test_receive_does_not_consume_send_sequence(
+    established,
+):
+
+    bob = established["bob"]
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    decrypt_for_bob(
+        established,
+        envelope,
+    )
+
+    assert bob.sent_count == 0
+
+    response = encrypt_secure_message(
+        session=bob,
+
+        signing_private_key=(
+            established["bob_private"]
+        ),
+
+        plaintext=b"Hello Alice",
+    )
+
+    assert response.header.sequence == 1
+
+
+def test_production_bidirectional_decryption(
+    established,
+):
+
+    alice_envelope = encrypt_from_alice(
+        established,
+        b"Hello Bob",
+    )
+
+    bob_envelope = encrypt_secure_message(
+        session=established["bob"],
+
+        signing_private_key=(
+            established["bob_private"]
+        ),
+
+        plaintext=b"Hello Alice",
+    )
+
+    assert decrypt_for_bob(
+        established,
+        alice_envelope,
+    ) == b"Hello Bob"
+
+    assert decrypt_secure_message(
+        session=established["alice"],
+
+        trusted_signing_public_key=(
+            established["bob_public"]
+        ),
+
+        envelope=bob_envelope,
+
+    ) == b"Hello Alice"
+
+    assert (
+        established["alice"]
+        .highest_received_sequence == 1
+    )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+# ==============================
+# Decryption Input Validation
+# ==============================
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        None,
+        {},
+        b"invalid",
+        "invalid",
+    ],
+)
+def test_invalid_secure_envelope_rejected(
+    established,
+    envelope,
+):
+
+    with pytest.raises(InvalidFieldError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "public_key",
+    [
+        None,
+        b"x" * 32,
+        "invalid",
+        {},
+    ],
+)
+def test_invalid_verification_key_rejected(
+    established,
+    public_key,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    with pytest.raises(
+        InvalidVerificationKeyError
+    ):
+
+        decrypt_secure_message(
+            session=established["bob"],
+
+            trusted_signing_public_key=public_key,
+
+            envelope=envelope,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+def test_private_key_rejected_as_verification_key(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    with pytest.raises(
+        InvalidVerificationKeyError
+    ):
+
+        decrypt_secure_message(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_private"]
+            ),
+
+            envelope=envelope,
+        )
+
+
+def test_invalid_decryption_session_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    with pytest.raises(SessionStateError):
+
+        decrypt_secure_message(
+            session=None,
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            envelope=envelope,
+        )
+
+# ==============================
+# Decryption Session State
+# ==============================
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        SessionState.PENDING,
+        SessionState.NEGOTIATING,
+        SessionState.CONFIRMING,
+    ],
+)
+def test_inactive_session_cannot_decrypt(
+    established,
+    state,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    receiver = SecureSession(
+        established["bob"].identity
+    )
+
+    if state in (
+        SessionState.NEGOTIATING,
+        SessionState.CONFIRMING,
+    ):
+
+        receiver.begin_negotiation()
+
+    if state == SessionState.CONFIRMING:
+
+        receiver.install_keys(
+            send_key=b"a" * 32,
+
+            receive_key=b"b" * 32,
+        )
+
+    assert receiver.state == state
+
+    with pytest.raises(SessionStateError):
+
+        decrypt_secure_message(
+            session=receiver,
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            envelope=envelope,
+        )
+
+    assert (
+        receiver.highest_received_sequence == 0
+    )
+
+
+def test_closed_session_cannot_decrypt(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    established["bob"].close()
+
+    with pytest.raises(SessionStateError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+
+def test_expired_session_cannot_decrypt(
+    monkeypatch,
+):
+
+    clock = [1000.0]
+
+    monkeypatch.setattr(
+        "client.protocol.session.time.monotonic",
+
+        lambda: clock[0],
+    )
+
+    context = establish_test_sessions(
+        lifetime_seconds=60
+    )
+
+    envelope = encrypt_from_alice(context)
+
+    clock[0] = 1060.0
+
+    with pytest.raises(SessionExpiredError):
+
+        decrypt_for_bob(
+            context,
+            envelope,
+        )
+
+    assert context["bob"].state == (
+        SessionState.EXPIRED
+    )
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 0
+    )
+
+# ==============================
+# Header Identity Tampering
+# ==============================
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "session_id",
+        "sender_id",
+        "sender_device_id",
+        "recipient_id",
+        "recipient_device_id",
+    ],
+)
+def test_decryption_rejects_identity_tampering(
+    established,
+    field,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    modified_header = replace(
+        envelope.header,
+
+        **{field: str(uuid.uuid4())},
+    )
+
+    modified = replace(
+        envelope,
+
+        header=modified_header,
+    )
+
+    with pytest.raises(SessionIdentityError):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+# ==============================
+# Payload and Signature Tampering
+# ==============================
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "nonce",
+        "ciphertext",
+        "signature",
+    ],
+)
+def test_decryption_rejects_payload_tampering(
+    established,
+    field,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    modified = replace(
+        envelope,
+
+        **{
+            field: flip_first_byte(
+                getattr(envelope, field)
+            )
+        },
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    # The original valid message remains acceptable.
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+
+def test_wrong_trusted_signing_key_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    _, wrong_public_key = (
+        generate_ed25519_keypair()
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_secure_message(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                wrong_public_key
+            ),
+
+            envelope=envelope,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+def test_sequence_tampering_does_not_update_replay(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    modified = replace(
+        envelope,
+
+        header=replace(
+            envelope.header,
+
+            sequence=10000,
+        ),
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+def test_valid_signature_invalid_gcm_tag_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    # Modify the final byte of the GCM tag.
+
+    modified_ciphertext = (
+        envelope.ciphertext[:-1]
+
+        + bytes([
+            envelope.ciphertext[-1] ^ 1
+        ])
+    )
+
+    # Re-sign the modified ciphertext using
+    # the legitimate signing key.
+
+    signature = sign_message(
+        established["alice_private"],
+
+        build_signature_input(
+            envelope.header,
+
+            envelope.nonce,
+
+            modified_ciphertext,
+        ),
+    )
+
+    modified = replace(
+        envelope,
+
+        ciphertext=modified_ciphertext,
+
+        signature=signature,
+    )
+
+    # Signature verification must succeed.
+
+    assert verify_signature(
+        established["alice_public"],
+
+        build_envelope_signature_input(
+            modified
+        ),
+
+        modified.signature,
+    )
+
+    # GCM authentication must still fail.
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    # Failed authentication must not consume
+    # the original message sequence.
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+def test_invalid_signature_prevents_aes_decryption(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    modified = replace(
+        envelope,
+
+        signature=flip_first_byte(
+            envelope.signature
+        ),
+    )
+
+    calls = []
+
+    def unexpected_decryption(*args, **kwargs):
+
+        calls.append(True)
+
+        pytest.fail(
+            "AES decryption must not run "
+            "before valid signature verification"
+        )
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "decrypt_message",
+
+        unexpected_decryption,
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert calls == []
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+# ==============================
+# Basic Replay Integration
+# ==============================
+
+def test_duplicate_envelope_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    decrypt_for_bob(
+        established,
+        envelope,
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+
+def test_out_of_order_decryption(
+    established,
+):
+
+    messages = [
+        encrypt_from_alice(
+            established,
+
+            str(index).encode(),
+        )
+
+        for index in (1, 2, 3)
+    ]
+
+    for index in (2, 0, 1):
+
+        recovered = decrypt_for_bob(
+            established,
+            messages[index],
+        )
+
+        assert recovered == (
+            str(index + 1).encode()
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 3
+    )
+
+
+def test_replay_rejected_before_signature_verification(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    decrypt_for_bob(
+        established,
+        envelope,
+    )
+
+    def unexpected_verification(*args, **kwargs):
+
+        pytest.fail(
+            "known replay must be rejected "
+            "before signature verification"
+        )
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "verify_signature",
+
+        unexpected_verification,
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+# ==============================
+# Decryption Failure Handling
+# ==============================
+
+def test_decryption_failure_preserves_replay_state(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    def failing_decryption(*args, **kwargs):
+
+        raise RuntimeError(
+            "simulated decryption failure"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            secure_messaging,
+
+            "decrypt_message",
+
+            failing_decryption,
+        )
+
+        with pytest.raises(MessageDecryptionError):
+
+            decrypt_for_bob(
+                established,
+                envelope,
+            )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+
+def test_signature_verification_failure_preserves_replay(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    def failing_verification(*args, **kwargs):
+
+        raise RuntimeError(
+            "simulated verification failure"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            secure_messaging,
+
+            "verify_signature",
+
+            failing_verification,
+        )
+
+        with pytest.raises(MessageDecryptionError):
+
+            decrypt_for_bob(
+                established,
+                envelope,
+            )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+def test_session_closed_during_decryption(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    original_decrypt = (
+        secure_messaging.decrypt_message
+    )
+
+    def decrypt_and_close(*args, **kwargs):
+
+        result = original_decrypt(
+            *args,
+            **kwargs,
+        )
+
+        established["bob"].close()
+
+        return result
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "decrypt_message",
+
+        decrypt_and_close,
+    )
+
+    with pytest.raises(SessionStateError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+    assert established["bob"].state == (
+        SessionState.CLOSED
+    )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+def test_session_expired_during_decryption(
+    monkeypatch,
+):
+
+    clock = [1000.0]
+
+    monkeypatch.setattr(
+        "client.protocol.session.time.monotonic",
+
+        lambda: clock[0],
+    )
+
+    context = establish_test_sessions(
+        lifetime_seconds=60
+    )
+
+    envelope = encrypt_from_alice(context)
+
+    original_decrypt = (
+        secure_messaging.decrypt_message
+    )
+
+    def decrypt_and_expire(*args, **kwargs):
+
+        result = original_decrypt(
+            *args,
+            **kwargs,
+        )
+
+        clock[0] = 1060.0
+
+        return result
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "decrypt_message",
+
+        decrypt_and_expire,
+    )
+
+    with pytest.raises(SessionExpiredError):
+
+        decrypt_for_bob(
+            context,
+            envelope,
+        )
+
+    assert context["bob"].state == (
+        SessionState.EXPIRED
+    )
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 0
+    )
+
+# ==============================
+# Secure Receive Frame Tests
+# ==============================
+
+@pytest.mark.parametrize(
+    "as_bytes",
+    [False, True],
+)
+def test_secure_receive_frame_round_trip(
+    established,
+    as_bytes,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    raw_frame = json.dumps(frame)
+
+    if as_bytes:
+
+        raw_frame = raw_frame.encode(
+            "utf-8"
+        )
+
+    recovered = decrypt_secure_receive_frame(
+        session=established["bob"],
+
+        trusted_signing_public_key=(
+            established["alice_public"]
+        ),
+
+        raw_frame=raw_frame,
+    )
+
+    assert recovered == b"Hello Bob"
+
+
+def test_receive_frame_duplicate_sequence_field(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    raw_frame = json.dumps(frame)
+
+    raw_frame = raw_frame.replace(
+        '"sequence": 1',
+
+        '"sequence": 1, "sequence": 999',
+
+        1,
+    )
+
+    with pytest.raises(DuplicateJSONKeyError):
+
+        decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=raw_frame,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "version",
+    [0, 1, 3, True, "2"],
+)
+def test_receive_frame_downgrade_rejected(
+    established,
+    version,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    frame["data"]["version"] = version
+
+    with pytest.raises(UnsupportedVersionError):
+
+        decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=json.dumps(frame),
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+def test_receive_frame_legacy_plaintext_rejected(
+    established,
+):
+
+    frame = {
+        "v": 1,
+
+        "type": "message",
+
+        "data": {
+            "version": 1,
+
+            "ciphertext": "Unencrypted message",
+
+            "nonce": None,
+        },
+    }
+
+    with pytest.raises(ProtocolError):
+
+        decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=json.dumps(frame),
+        )
+
+def test_receive_frame_server_metadata_not_authenticated(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    frame["data"]["id"] = str(
+        uuid.uuid4()
+    )
+
+    frame["data"]["created_at"] = (
+        "2026-02-01T00:00:00Z"
+    )
+
+    assert decrypt_secure_receive_frame(
+        session=established["bob"],
+
+        trusted_signing_public_key=(
+            established["alice_public"]
+        ),
+
+        raw_frame=json.dumps(frame),
+
+    ) == b"Hello Bob"
+
+
+def test_receive_frame_modified_sender_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    frame["data"]["sender_id"] = str(
+        uuid.uuid4()
+    )
+
+    with pytest.raises(SessionIdentityError):
+
+        decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=json.dumps(frame),
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+
+def test_receive_frame_replay_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    first_frame = make_server_receive_frame(
+        envelope
+    )
+
+    second_frame = make_server_receive_frame(
+        envelope
+    )
+
+    # The server-generated message IDs differ,
+    # but the authenticated message is the same.
+
+    assert (
+        first_frame["data"]["id"]
+        != second_frame["data"]["id"]
+    )
+
+    decrypt_secure_receive_frame(
+        session=established["bob"],
+
+        trusted_signing_public_key=(
+            established["alice_public"]
+        ),
+
+        raw_frame=json.dumps(first_frame),
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=json.dumps(second_frame),
+        )
 

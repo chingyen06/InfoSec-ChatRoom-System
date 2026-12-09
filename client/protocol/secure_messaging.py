@@ -8,10 +8,12 @@ from cryptography.hazmat.primitives.asymmetric import (
 
 from client.crypto.encryption import (
     encrypt_message,
+    decrypt_message,
 )
 
 from client.crypto.signature import (
     sign_message,
+    verify_signature,
 )
 
 from .constants import (
@@ -33,15 +35,29 @@ from .aad import (
 
 from .signing import (
     build_signature_input,
+    build_envelope_signature_input,
 )
+
+from .canonical import (
+    parse_receive_frame_json,
+)
+
+from cryptography.exceptions import InvalidTag
 
 from .errors import (
     ProtocolError,
+    InvalidFieldError,
+
     SessionStateError,
     SessionExpiredError,
+
     MessageEncryptionError,
     InvalidPlaintextError,
     InvalidSigningKeyError,
+
+    MessageDecryptionError,
+    MessageAuthenticationError,
+    InvalidVerificationKeyError,
 )
 
 
@@ -219,3 +235,186 @@ def build_secure_send_frame(
     )
 
     return envelope.to_send_frame()
+
+def _validate_secure_envelope(
+    envelope: SecureMessageEnvelope,
+) -> None:
+
+    if type(envelope) is not SecureMessageEnvelope:
+        raise InvalidFieldError(
+            "invalid secure message envelope"
+        )
+
+
+def _validate_verification_key(
+    public_key: ed25519.Ed25519PublicKey,
+) -> None:
+
+    if not isinstance(
+        public_key,
+        ed25519.Ed25519PublicKey,
+    ):
+        raise InvalidVerificationKeyError(
+            "invalid Ed25519 verification public key"
+        )
+
+def decrypt_secure_message(
+    session: SecureSession,
+
+    trusted_signing_public_key: (
+        ed25519.Ed25519PublicKey
+    ),
+
+    envelope: SecureMessageEnvelope,
+
+) -> bytes:
+    """
+    Authenticate and decrypt a message using
+    an active secure session.
+
+    Pipeline:
+        Validate input
+        Validate session and incoming identity
+        Replay pre-check
+        Verify Ed25519 signature
+        Reconstruct AAD
+        AES-GCM authenticated decryption
+        Commit replay state
+        Return verified plaintext
+
+    Plaintext is never returned unless every
+    validation step succeeds.
+    """
+
+    if type(session) is not SecureSession:
+        raise SessionStateError(
+            "invalid secure session"
+        )
+
+    _validate_secure_envelope(
+        envelope
+    )
+
+    _validate_verification_key(
+        trusted_signing_public_key
+    )
+
+    # Validate session state, peer identity,
+    # sequence limit and replay eligibility.
+    #
+    # This does NOT update replay state.
+
+    receive_key = session.prepare_incoming(
+        envelope.header
+    )
+
+    try:
+
+        # Reconstruct the authenticated
+        # signature input.
+
+        signature_input = (
+            build_envelope_signature_input(
+                envelope
+            )
+        )
+
+        # Verify the trusted sender's signature
+        # before attempting AES-GCM decryption.
+
+        verified = verify_signature(
+            trusted_signing_public_key,
+
+            signature_input,
+
+            envelope.signature,
+        )
+
+        if not verified:
+            raise MessageAuthenticationError(
+                "secure message authentication failed"
+            )
+
+        # Reconstruct authenticated metadata.
+
+        aad = build_aad(
+            envelope.header
+        )
+
+        # AES-GCM authenticated decryption.
+        # Raises InvalidTag on authentication failure.
+
+        plaintext = decrypt_message(
+            receive_key,
+
+            envelope.nonce,
+
+            envelope.ciphertext,
+
+            aad,
+        )
+
+    except InvalidTag:
+
+        raise MessageAuthenticationError(
+            "secure message authentication failed"
+        ) from None
+
+    except ProtocolError:
+
+        raise
+
+    except Exception:
+
+        raise MessageDecryptionError(
+            "secure message decryption failed"
+        ) from None
+
+    finally:
+
+        # Release the temporary receive key reference.
+        del receive_key
+
+    # Commit only after successful signature
+    # verification and authenticated decryption.
+    #
+    # This rechecks session state and rejects
+    # concurrent duplicate acceptance.
+
+    session.commit_incoming(
+        envelope.header
+    )
+
+    return plaintext
+
+def decrypt_secure_receive_frame(
+    session: SecureSession,
+
+    trusted_signing_public_key: (
+        ed25519.Ed25519PublicKey
+    ),
+
+    raw_frame: str | bytes,
+
+) -> bytes:
+    """
+    Parse and decrypt a server-to-client
+    secure WebSocket message frame.
+
+    This function does not perform network I/O.
+    """
+
+    envelope = parse_receive_frame_json(
+        raw_frame
+    )
+
+    return decrypt_secure_message(
+        session=session,
+
+        trusted_signing_public_key=(
+            trusted_signing_public_key
+        ),
+
+        envelope=envelope,
+    )
+

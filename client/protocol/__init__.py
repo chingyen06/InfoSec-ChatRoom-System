@@ -54,6 +54,9 @@ from .errors import (
     MessageEncryptionError,
     InvalidPlaintextError,
     InvalidSigningKeyError,
+    MessageDecryptionError,
+    MessageAuthenticationError,
+    InvalidVerificationKeyError,
 )
 
 from .aad import build_aad
@@ -104,6 +107,9 @@ from .confirmation import (
 from .secure_messaging import (
     encrypt_secure_message,
     build_secure_send_frame,
+
+    decrypt_secure_message,
+    decrypt_secure_receive_frame,
 )
 
 __all__ = [
@@ -195,4 +201,9 @@ __all__ = [
     "MessageEncryptionError",
     "InvalidPlaintextError",
     "InvalidSigningKeyError",
+    "decrypt_secure_message",
+    "decrypt_secure_receive_frame",
+    "MessageDecryptionError",
+    "MessageAuthenticationError",
+    "InvalidVerificationKeyError",
 ]
