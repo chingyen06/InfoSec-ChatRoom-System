@@ -1,7 +1,9 @@
 import json
 import uuid
 
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -92,23 +94,60 @@ def establish_test_sessions(
     *,
     max_messages=2**20,
     lifetime_seconds=3600,
+    replay_window_size=64,
+    receiver_max_messages=None,
+    previous_context=None,
 ):
 
-    alice_private, alice_public = (
-        generate_ed25519_keypair()
-    )
+    if receiver_max_messages is None:
 
-    bob_private, bob_public = (
-        generate_ed25519_keypair()
-    )
+        receiver_max_messages = max_messages
 
-    alice_identity = SessionIdentity.create_initiator(
-        local_user_id=str(uuid.uuid4()),
-        local_device_id=str(uuid.uuid4()),
+    if previous_context is None:
 
-        peer_user_id=str(uuid.uuid4()),
-        peer_device_id=str(uuid.uuid4()),
-    )
+        alice_private, alice_public = (
+            generate_ed25519_keypair()
+        )
+
+        bob_private, bob_public = (
+            generate_ed25519_keypair()
+        )
+
+        alice_identity = (
+            SessionIdentity.create_initiator(
+                local_user_id=str(uuid.uuid4()),
+
+                local_device_id=str(uuid.uuid4()),
+
+                peer_user_id=str(uuid.uuid4()),
+
+                peer_device_id=str(uuid.uuid4()),
+            )
+        )
+
+    else:
+
+        alice_private = (
+            previous_context["alice_private"]
+        )
+
+        alice_public = (
+            previous_context["alice_public"]
+        )
+
+        bob_private = (
+            previous_context["bob_private"]
+        )
+
+        bob_public = (
+            previous_context["bob_public"]
+        )
+
+        alice_identity = replace(
+            previous_context["alice"].identity,
+
+            session_id=str(uuid.uuid4()),
+        )
 
     bob_identity = SessionIdentity(
         session_id=alice_identity.session_id,
@@ -128,14 +167,18 @@ def establish_test_sessions(
         max_messages=max_messages,
 
         lifetime_seconds=lifetime_seconds,
+
+        replay_window_size=replay_window_size,
     )
 
     bob = SecureSession(
         bob_identity,
 
-        max_messages=max_messages,
+        max_messages=receiver_max_messages,
 
         lifetime_seconds=lifetime_seconds,
+
+        replay_window_size=replay_window_size,
     )
 
     alice_registry = SessionRegistry(
@@ -2498,4 +2541,1421 @@ def test_receive_frame_replay_rejected(
 
             raw_frame=json.dumps(second_frame),
         )
+
+# ==============================
+# Session-based Replay Security
+# Concurrent Replay Tests
+# ==============================
+
+def test_concurrent_duplicate_message_acceptance(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established,
+
+        b"Concurrent replay test",
+    )
+
+    def receive(_):
+
+        try:
+
+            plaintext = decrypt_for_bob(
+                established,
+                envelope,
+            )
+
+            return (
+                "accepted",
+                plaintext,
+            )
+
+        except ReplayRejectedError:
+
+            return (
+                "rejected",
+                None,
+            )
+
+    with ThreadPoolExecutor(
+        max_workers=8
+    ) as executor:
+
+        results = list(
+            executor.map(
+                receive,
+
+                range(32),
+            )
+        )
+
+    accepted = [
+        value
+
+        for status, value in results
+
+        if status == "accepted"
+    ]
+
+    rejected = [
+        value
+
+        for status, value in results
+
+        if status == "rejected"
+    ]
+
+    assert accepted == [
+        b"Concurrent replay test"
+    ]
+
+    assert len(rejected) == 31
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+def test_replay_commit_race_condition(
+    established,
+    monkeypatch,
+):
+
+    envelope = encrypt_from_alice(
+        established,
+
+        b"Replay race condition",
+    )
+
+    barrier = Barrier(2)
+
+    original_decrypt = (
+        secure_messaging.decrypt_message
+    )
+
+    def synchronized_decryption(
+        *args,
+        **kwargs,
+    ):
+
+        plaintext = original_decrypt(
+            *args,
+            **kwargs,
+        )
+
+        # Both threads must finish AES-GCM
+        # before either can commit replay state.
+
+        barrier.wait(timeout=5)
+
+        return plaintext
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "decrypt_message",
+
+        synchronized_decryption,
+    )
+
+    def receive():
+
+        try:
+
+            plaintext = decrypt_for_bob(
+                established,
+                envelope,
+            )
+
+            return (
+                "accepted",
+                plaintext,
+            )
+
+        except ReplayRejectedError:
+
+            return (
+                "rejected",
+                None,
+            )
+
+    with ThreadPoolExecutor(
+        max_workers=2
+    ) as executor:
+
+        first = executor.submit(
+            receive
+        )
+
+        second = executor.submit(
+            receive
+        )
+
+        results = [
+            first.result(timeout=10),
+
+            second.result(timeout=10),
+        ]
+
+    accepted = [
+        value
+
+        for status, value in results
+
+        if status == "accepted"
+    ]
+
+    assert accepted == [
+        b"Replay race condition"
+    ]
+
+    assert sum(
+        status == "rejected"
+
+        for status, _ in results
+    ) == 1
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+def test_concurrent_distinct_messages(
+    established,
+):
+
+    messages = [
+        encrypt_from_alice(
+            established,
+
+            str(index).encode("utf-8"),
+        )
+
+        for index in range(1, 33)
+    ]
+
+    # Deliver messages in reverse order.
+    messages.reverse()
+
+    def receive(envelope):
+
+        return decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+    with ThreadPoolExecutor(
+        max_workers=8
+    ) as executor:
+
+        results = list(
+            executor.map(
+                receive,
+                messages,
+            )
+        )
+
+    expected = {
+        str(index).encode("utf-8")
+
+        for index in range(1, 33)
+    }
+
+    assert len(results) == 32
+
+    assert set(results) == expected
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 32
+    )
+
+# ==============================
+# Sliding Window Boundary
+# ==============================
+
+@pytest.mark.parametrize(
+    "window_size",
+    [8, 16, 64],
+)
+def test_replay_window_boundary(
+    window_size,
+):
+
+    context = establish_test_sessions(
+        replay_window_size=window_size
+    )
+
+    highest = window_size + 2
+
+    envelopes = {}
+
+    for sequence in range(
+        1,
+        highest + 1,
+    ):
+
+        envelopes[sequence] = (
+            encrypt_from_alice(
+                context,
+
+                str(sequence).encode(),
+            )
+        )
+
+    # Advance the replay window.
+
+    assert decrypt_for_bob(
+        context,
+
+        envelopes[highest],
+    ) == str(highest).encode()
+
+    oldest_valid = (
+        highest - window_size + 1
+    )
+
+    first_invalid = (
+        oldest_valid - 1
+    )
+
+    # Oldest valid sequence is accepted.
+
+    assert decrypt_for_bob(
+        context,
+
+        envelopes[oldest_valid],
+    ) == str(oldest_valid).encode()
+
+    # First sequence outside the window
+    # must be rejected.
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+
+            envelopes[first_invalid],
+        )
+
+    # Oldest valid sequence has now been
+    # accepted and must not be accepted twice.
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+
+            envelopes[oldest_valid],
+        )
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == highest
+    )
+
+def test_replay_window_advancement():
+
+    context = establish_test_sessions(
+        replay_window_size=8
+    )
+
+    messages = {
+        sequence: encrypt_from_alice(
+            context,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 13)
+    }
+
+    # Highest = 4.
+
+    decrypt_for_bob(
+        context,
+        messages[4],
+    )
+
+    # Highest advances to 8.
+    # Sequence 4 should remain marked.
+
+    decrypt_for_bob(
+        context,
+        messages[8],
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+            messages[4],
+        )
+
+    # Sequence 3 is still inside the window.
+
+    assert decrypt_for_bob(
+        context,
+        messages[3],
+    ) == b"3"
+
+    # Advance highest to 12.
+    # Valid range is now [5, 12].
+
+    decrypt_for_bob(
+        context,
+        messages[12],
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+            messages[4],
+        )
+
+    assert decrypt_for_bob(
+        context,
+        messages[5],
+    ) == b"5"
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 12
+    )
+
+def test_large_sequence_gap():
+
+    context = establish_test_sessions(
+        replay_window_size=64
+    )
+
+    first = encrypt_from_alice(
+        context,
+
+        b"First message",
+    )
+
+    latest = None
+
+    # Allocate sequences 2 through 100.
+    # Simulate messages not delivered by transport.
+
+    for _ in range(2, 101):
+
+        latest = encrypt_from_alice(
+            context,
+
+            b"Later message",
+        )
+
+    assert latest.header.sequence == 100
+
+    assert decrypt_for_bob(
+        context,
+        first,
+    ) == b"First message"
+
+    assert decrypt_for_bob(
+        context,
+        latest,
+    ) == b"Later message"
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 100
+    )
+
+    # Sequence 1 is now outside the window.
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+            first,
+        )
+
+    # Latest message is also already accepted.
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+            latest,
+        )
+
+def test_out_of_order_messages_with_gaps(
+    established,
+):
+
+    envelopes = {
+        sequence: encrypt_from_alice(
+            established,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 11)
+    }
+
+    delivery_order = [
+        10,
+        7,
+        3,
+        9,
+        1,
+        5,
+    ]
+
+    for sequence in delivery_order:
+
+        assert decrypt_for_bob(
+            established,
+
+            envelopes[sequence],
+
+        ) == str(sequence).encode()
+
+    for sequence in delivery_order:
+
+        with pytest.raises(
+            ReplayRejectedError
+        ):
+
+            decrypt_for_bob(
+                established,
+
+                envelopes[sequence],
+            )
+
+    # Previously missing messages remain valid.
+
+    for sequence in (2, 4, 6, 8):
+
+        assert decrypt_for_bob(
+            established,
+
+            envelopes[sequence],
+
+        ) == str(sequence).encode()
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 10
+    )
+
+# ==============================
+# Session Isolation Tests
+# ==============================
+
+def test_same_devices_independent_replay_state(
+    established,
+):
+
+    first_context = established
+
+    second_context = establish_test_sessions(
+        previous_context=first_context
+    )
+
+    first = encrypt_from_alice(
+        first_context,
+
+        b"First session",
+    )
+
+    second = encrypt_from_alice(
+        second_context,
+
+        b"Second session",
+    )
+
+    assert (
+        first.header.sender_device_id
+        == second.header.sender_device_id
+    )
+
+    assert (
+        first.header.recipient_device_id
+        == second.header.recipient_device_id
+    )
+
+    assert (
+        first.header.session_id
+        != second.header.session_id
+    )
+
+    assert first.header.sequence == 1
+
+    assert second.header.sequence == 1
+
+    assert decrypt_for_bob(
+        first_context,
+        first,
+    ) == b"First session"
+
+    assert (
+        second_context["bob"]
+        .highest_received_sequence == 0
+    )
+
+    assert decrypt_for_bob(
+        second_context,
+        second,
+    ) == b"Second session"
+
+    assert (
+        first_context["bob"]
+        .highest_received_sequence == 1
+    )
+
+    assert (
+        second_context["bob"]
+        .highest_received_sequence == 1
+    )
+
+def test_cross_session_message_replay(
+    established,
+):
+
+    old_context = established
+
+    old_envelope = encrypt_from_alice(
+        old_context
+    )
+
+    new_context = establish_test_sessions(
+        previous_context=old_context
+    )
+
+    with pytest.raises(SessionIdentityError):
+
+        decrypt_for_bob(
+            new_context,
+            old_envelope,
+        )
+
+    assert (
+        new_context["bob"]
+        .highest_received_sequence == 0
+    )
+
+    new_envelope = encrypt_from_alice(
+        new_context
+    )
+
+    assert new_envelope.header.sequence == 1
+
+    assert decrypt_for_bob(
+        new_context,
+        new_envelope,
+    ) == b"Hello Bob"
+
+def test_resigned_cross_session_message_rejected(
+    established,
+):
+
+    old_context = established
+
+    old_envelope = encrypt_from_alice(
+        old_context
+    )
+
+    new_context = establish_test_sessions(
+        previous_context=old_context
+    )
+
+    new_header = replace(
+        old_envelope.header,
+
+        session_id=(
+            new_context["alice"].session_id
+        ),
+    )
+
+    modified_signature = sign_message(
+        old_context["alice_private"],
+
+        build_signature_input(
+            new_header,
+
+            old_envelope.nonce,
+
+            old_envelope.ciphertext,
+        ),
+    )
+
+    modified = replace(
+        old_envelope,
+
+        header=new_header,
+
+        signature=modified_signature,
+    )
+
+    # The identity signature is valid.
+
+    assert verify_signature(
+        new_context["alice_public"],
+
+        build_envelope_signature_input(
+            modified
+        ),
+
+        modified.signature,
+    )
+
+    # The old ciphertext cannot authenticate
+    # under the new session context and key.
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            new_context,
+            modified,
+        )
+
+    assert (
+        new_context["bob"]
+        .highest_received_sequence == 0
+    )
+
+    # A genuine message using sequence 1
+    # must still be acceptable.
+
+    valid = encrypt_from_alice(
+        new_context
+    )
+
+    assert valid.header.sequence == 1
+
+    assert decrypt_for_bob(
+        new_context,
+        valid,
+    ) == b"Hello Bob"
+
+def test_cross_direction_replay_isolation(
+    established,
+):
+
+    alice = established["alice"]
+
+    bob = established["bob"]
+
+    alice_message = encrypt_from_alice(
+        established,
+
+        b"Alice to Bob",
+    )
+
+    bob_message = encrypt_secure_message(
+        session=bob,
+
+        signing_private_key=(
+            established["bob_private"]
+        ),
+
+        plaintext=b"Bob to Alice",
+    )
+
+    assert alice_message.header.sequence == 1
+
+    assert bob_message.header.sequence == 1
+
+    # Alice's message cannot be reflected
+    # into Alice's receiving session.
+
+    with pytest.raises(SessionIdentityError):
+
+        decrypt_secure_message(
+            session=alice,
+
+            trusted_signing_public_key=(
+                established["bob_public"]
+            ),
+
+            envelope=alice_message,
+        )
+
+    assert alice.highest_received_sequence == 0
+
+    # Both legitimate directions remain valid.
+
+    assert decrypt_for_bob(
+        established,
+        alice_message,
+    ) == b"Alice to Bob"
+
+    assert decrypt_secure_message(
+        session=alice,
+
+        trusted_signing_public_key=(
+            established["bob_public"]
+        ),
+
+        envelope=bob_message,
+
+    ) == b"Bob to Alice"
+
+    assert alice.highest_received_sequence == 1
+
+    assert bob.highest_received_sequence == 1
+
+def test_new_session_after_restart(
+    established,
+):
+
+    old_context = established
+
+    old_envelope = encrypt_from_alice(
+        old_context
+    )
+
+    decrypt_for_bob(
+        old_context,
+        old_envelope,
+    )
+
+    old_context["alice"].close()
+
+    old_context["bob"].close()
+
+    # Simulate a new application session
+    # with the same long-term device identity.
+
+    restarted = establish_test_sessions(
+        previous_context=old_context
+    )
+
+    assert (
+        restarted["alice"].sent_count == 0
+    )
+
+    assert (
+        restarted["bob"]
+        .highest_received_sequence == 0
+    )
+
+    with pytest.raises(SessionIdentityError):
+
+        decrypt_for_bob(
+            restarted,
+            old_envelope,
+        )
+
+    new_envelope = encrypt_from_alice(
+        restarted
+    )
+
+    assert new_envelope.header.sequence == 1
+
+    assert decrypt_for_bob(
+        restarted,
+        new_envelope,
+    ) == b"Hello Bob"
+
+    assert (
+        restarted["bob"]
+        .highest_received_sequence == 1
+    )
+
+# ==============================
+# Replay State Pollution
+# ==============================
+
+def test_high_sequence_tampering_preserves_window(
+    established,
+):
+
+    first = encrypt_from_alice(
+        established,
+
+        b"Message 1",
+    )
+
+    second = encrypt_from_alice(
+        established,
+
+        b"Message 2",
+    )
+
+    third = encrypt_from_alice(
+        established,
+
+        b"Message 3",
+    )
+
+    # Create a gap at sequence 2.
+
+    decrypt_for_bob(
+        established,
+        first,
+    )
+
+    decrypt_for_bob(
+        established,
+        third,
+    )
+
+    modified = replace(
+        second,
+
+        header=replace(
+            second.header,
+
+            sequence=2**20,
+        ),
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 3
+    )
+
+    # The original gap must remain acceptable.
+
+    assert decrypt_for_bob(
+        established,
+        second,
+    ) == b"Message 2"
+
+    # Existing replay records must remain intact.
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            established,
+            first,
+        )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            established,
+            third,
+        )
+
+def test_authenticated_receive_sequence_limit():
+
+    context = establish_test_sessions(
+        max_messages=3,
+
+        receiver_max_messages=2,
+    )
+
+    messages = [
+        encrypt_from_alice(
+            context,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 4)
+    ]
+
+    third = messages[2]
+
+    assert third.header.sequence == 3
+
+    # Confirm this is a legitimately signed
+    # message rather than a modified packet.
+
+    assert verify_signature(
+        context["alice_public"],
+
+        build_envelope_signature_input(
+            third
+        ),
+
+        third.signature,
+    )
+
+    with pytest.raises(SessionLimitError):
+
+        decrypt_for_bob(
+            context,
+            third,
+        )
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 0
+    )
+
+    # Messages within the local limit
+    # remain acceptable.
+
+    assert decrypt_for_bob(
+        context,
+        messages[0],
+    ) == b"1"
+
+    assert decrypt_for_bob(
+        context,
+        messages[1],
+    ) == b"2"
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 2
+    )
+
+def test_maximum_sequence_tampering_rejected(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    modified = replace(
+        envelope,
+
+        header=replace(
+            envelope.header,
+
+            sequence=(2**64) - 1,
+        ),
+    )
+
+    with pytest.raises(SessionLimitError):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 0
+    )
+
+    assert decrypt_for_bob(
+        established,
+        envelope,
+    ) == b"Hello Bob"
+
+# ==============================
+# Server Metadata Replay
+# ==============================
+
+def test_replay_with_modified_server_metadata(
+    established,
+):
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    frame = make_server_receive_frame(
+        envelope
+    )
+
+    def receive(raw_frame):
+
+        return decrypt_secure_receive_frame(
+            session=established["bob"],
+
+            trusted_signing_public_key=(
+                established["alice_public"]
+            ),
+
+            raw_frame=raw_frame,
+        )
+
+    assert receive(
+        json.dumps(frame)
+    ) == b"Hello Bob"
+
+    for index in range(10):
+
+        modified = make_server_receive_frame(
+            envelope
+        )
+
+        modified["data"]["id"] = str(
+            uuid.uuid4()
+        )
+
+        modified["data"]["created_at"] = (
+            f"2026-01-{index + 1:02d}T00:00:00Z"
+        )
+
+        with pytest.raises(ReplayRejectedError):
+
+            receive(
+                json.dumps(modified)
+            )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 1
+    )
+
+# ==============================
+# Authentication Failure
+# ==============================
+
+def test_invalid_tag_preserves_replay_bitmap(
+    established,
+):
+
+    messages = [
+        encrypt_from_alice(
+            established,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 4)
+    ]
+
+    first, second, third = messages
+
+    decrypt_for_bob(
+        established,
+        first,
+    )
+
+    decrypt_for_bob(
+        established,
+        third,
+    )
+
+    corrupted_ciphertext = (
+        second.ciphertext[:-1]
+
+        + bytes([
+            second.ciphertext[-1] ^ 1
+        ])
+    )
+
+    signature = sign_message(
+        established["alice_private"],
+
+        build_signature_input(
+            second.header,
+
+            second.nonce,
+
+            corrupted_ciphertext,
+        ),
+    )
+
+    modified = replace(
+        second,
+
+        ciphertext=corrupted_ciphertext,
+
+        signature=signature,
+    )
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            established,
+            modified,
+        )
+
+    assert (
+        established["bob"]
+        .highest_received_sequence == 3
+    )
+
+    assert decrypt_for_bob(
+        established,
+        second,
+    ) == b"2"
+
+    for envelope in messages:
+
+        with pytest.raises(
+            ReplayRejectedError
+        ):
+
+            decrypt_for_bob(
+                established,
+                envelope,
+            )
+
+def test_failed_authentication_cannot_evict_window():
+
+    context = establish_test_sessions(
+        replay_window_size=8
+    )
+
+    envelopes = [
+        encrypt_from_alice(
+            context,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 10)
+    ]
+
+    first = envelopes[0]
+
+    second = envelopes[1]
+
+    latest = envelopes[8]
+
+    decrypt_for_bob(
+        context,
+        second,
+    )
+
+    modified = replace(
+        latest,
+
+        signature=flip_first_byte(
+            latest.signature
+        ),
+    )
+
+    # Accepting sequence 9 prematurely would
+    # move the window from highest 2 to 9,
+    # causing sequence 1 to become too old.
+
+    with pytest.raises(
+        MessageAuthenticationError
+    ):
+
+        decrypt_for_bob(
+            context,
+            modified,
+        )
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 2
+    )
+
+    assert decrypt_for_bob(
+        context,
+        first,
+    ) == b"1"
+
+    # A genuine sequence 9 can advance
+    # the window normally.
+
+    assert decrypt_for_bob(
+        context,
+        latest,
+    ) == b"9"
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 9
+    )
+
+# ==============================
+# Commit-time State Changes
+# ==============================
+
+def test_message_becomes_too_old_during_decryption(
+    monkeypatch,
+):
+
+    context = establish_test_sessions(
+        replay_window_size=8
+    )
+
+    envelopes = [
+        encrypt_from_alice(
+            context,
+
+            str(sequence).encode(),
+        )
+
+        for sequence in range(1, 10)
+    ]
+
+    first = envelopes[0]
+
+    latest = envelopes[8]
+
+    original_decrypt = (
+        secure_messaging.decrypt_message
+    )
+
+    advanced = []
+
+    def decrypt_and_advance(
+        key,
+        nonce,
+        ciphertext,
+        aad,
+    ):
+
+        plaintext = original_decrypt(
+            key,
+
+            nonce,
+
+            ciphertext,
+
+            aad,
+        )
+
+        # Simulate another message committing
+        # while the first message is in flight.
+
+        if nonce == first.nonce:
+
+            advanced.append(
+                decrypt_for_bob(
+                    context,
+                    latest,
+                )
+            )
+
+        return plaintext
+
+    monkeypatch.setattr(
+        secure_messaging,
+
+        "decrypt_message",
+
+        decrypt_and_advance,
+    )
+
+    with pytest.raises(ReplayRejectedError):
+
+        decrypt_for_bob(
+            context,
+            first,
+        )
+
+    assert advanced == [b"9"]
+
+    assert (
+        context["bob"]
+        .highest_received_sequence == 9
+    )
+
+def test_session_closed_before_replay_commit(
+    established,
+    monkeypatch,
+):
+
+    receiver = established["bob"]
+
+    envelope = encrypt_from_alice(
+        established
+    )
+
+    original_commit = (
+        SecureSession.commit_incoming
+    )
+
+    def close_before_commit(
+        self,
+        header,
+    ):
+
+        if self is receiver:
+
+            self.close()
+
+        return original_commit(
+            self,
+            header,
+        )
+
+    monkeypatch.setattr(
+        SecureSession,
+
+        "commit_incoming",
+
+        close_before_commit,
+    )
+
+    with pytest.raises(SessionStateError):
+
+        decrypt_for_bob(
+            established,
+            envelope,
+        )
+
+    assert receiver.state == (
+        SessionState.CLOSED
+    )
+
+    assert receiver.highest_received_sequence == 0
+
+def test_session_expired_before_replay_commit(
+    monkeypatch,
+):
+
+    clock = [1000.0]
+
+    monkeypatch.setattr(
+        "client.protocol.session.time.monotonic",
+
+        lambda: clock[0],
+    )
+
+    context = establish_test_sessions(
+        lifetime_seconds=60
+    )
+
+    receiver = context["bob"]
+
+    envelope = encrypt_from_alice(
+        context
+    )
+
+    original_commit = (
+        SecureSession.commit_incoming
+    )
+
+    def expire_before_commit(
+        self,
+        header,
+    ):
+
+        if self is receiver:
+
+            clock[0] = 1060.0
+
+        return original_commit(
+            self,
+            header,
+        )
+
+    monkeypatch.setattr(
+        SecureSession,
+
+        "commit_incoming",
+
+        expire_before_commit,
+    )
+
+    with pytest.raises(SessionExpiredError):
+
+        decrypt_for_bob(
+            context,
+            envelope,
+        )
+
+    assert receiver.state == (
+        SessionState.EXPIRED
+    )
+
+    assert receiver.highest_received_sequence == 0
 
