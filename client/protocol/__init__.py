@@ -49,6 +49,11 @@ from .errors import (
     ConfirmationAuthenticationError,
     ConfirmationIdentityError,
     ConfirmationStateError,
+
+    SecureMessagingError,
+    MessageEncryptionError,
+    InvalidPlaintextError,
+    InvalidSigningKeyError,
 )
 
 from .aad import build_aad
@@ -94,6 +99,11 @@ from .confirmation import (
     build_confirmation_input,
     generate_confirmation_proof,
     verify_confirmation_proof,
+)
+
+from .secure_messaging import (
+    encrypt_secure_message,
+    build_secure_send_frame,
 )
 
 __all__ = [
@@ -177,4 +187,12 @@ __all__ = [
     "ConfirmationAuthenticationError",
     "ConfirmationIdentityError",
     "ConfirmationStateError",
+
+    "encrypt_secure_message",
+    "build_secure_send_frame",
+
+    "SecureMessagingError",
+    "MessageEncryptionError",
+    "InvalidPlaintextError",
+    "InvalidSigningKeyError",
 ]

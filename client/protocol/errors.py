@@ -117,3 +117,19 @@ class ConfirmationIdentityError(ConfirmationError):
 
 class ConfirmationStateError(ConfirmationError):
     """Invalid key confirmation state."""
+
+
+class SecureMessagingError(ProtocolError):
+    """Base exception for secure messaging operations."""
+
+
+class MessageEncryptionError(SecureMessagingError):
+    """Secure message encryption or signing failed."""
+
+
+class InvalidPlaintextError(SecureMessagingError):
+    """Invalid plaintext type or size."""
+
+
+class InvalidSigningKeyError(SecureMessagingError):
+    """Invalid message signing key."""
