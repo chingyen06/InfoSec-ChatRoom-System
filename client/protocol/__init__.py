@@ -61,6 +61,9 @@ from .errors import (
     KeyExchangeFrameError,
     KeyExchangeFrameValidationError,
     KeyExchangeFrameIdentityError,
+
+    AmbiguousSessionError,
+    SessionManagerClosedError,
 )
 
 from .aad import build_aad
@@ -119,6 +122,11 @@ from .secure_messaging import (
 from .handshake_frames import (
     build_key_exchange_send_frame,
     parse_key_exchange_receive_frame,
+)
+
+from .session_manager import (
+    SessionManager,
+    SessionInfo,
 )
 
 __all__ = [
@@ -222,4 +230,10 @@ __all__ = [
     "KeyExchangeFrameError",
     "KeyExchangeFrameValidationError",
     "KeyExchangeFrameIdentityError",
+
+    "SessionManager",
+    "SessionInfo",
+
+    "AmbiguousSessionError",
+    "SessionManagerClosedError",
 ]

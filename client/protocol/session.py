@@ -823,3 +823,54 @@ class SessionRegistry:
         with self._lock:
 
             return len(self._sessions)
+
+    def find_for_peer(
+        self,
+        *,
+        peer_user_id: str,
+        peer_device_id: str,
+    ) -> tuple[SecureSession, ...]:
+
+        _validate_uuid(
+            peer_user_id,
+            "peer_user_id",
+        )
+
+        _validate_uuid(
+            peer_device_id,
+            "peer_device_id",
+        )
+
+        with self._lock:
+
+            return tuple(
+                session
+
+                for session in self._sessions.values()
+
+                if (
+                    session.identity.peer_user_id
+                    == peer_user_id
+
+                    and session.identity.peer_device_id
+                    == peer_device_id
+                )
+            )
+
+    def close_all(self) -> int:
+
+        closed = 0
+
+        with self._lock:
+
+            for session in self._sessions.values():
+
+                if session.state in TERMINAL_STATES:
+
+                    continue
+
+                session.close()
+
+                closed += 1
+
+        return closed

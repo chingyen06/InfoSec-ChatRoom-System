@@ -157,3 +157,11 @@ class KeyExchangeFrameValidationError(KeyExchangeFrameError):
 
 class KeyExchangeFrameIdentityError(KeyExchangeFrameError):
     """Key exchange routing identity mismatch."""
+
+
+class AmbiguousSessionError(SessionError):
+    """Multiple active sessions match the peer."""
+
+
+class SessionManagerClosedError(SessionStateError):
+    """The session manager has been closed."""
