@@ -1,11 +1,20 @@
 # 資料庫結構
 
-PostgreSQL 16，由 SQLAlchemy 於 Server 啟動時以 `create_all` 建立。尚未使用 migration 工具，資料表結構變更後開發環境須重建資料庫：
+PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的資料表，再由 `app/migrations.py` 的 `SchemaMigrator` 套用尚未執行的 migration，既有資料保留，不需重建資料庫。
 
-```powershell
-docker compose down -v
-docker compose up -d --build
-```
+## schema_migrations
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| version | integer | 主鍵，migration 版本 |
+| description | text | 變更內容 |
+| applied_at | timestamptz | 套用時間 |
+
+| 版本 | 變更 |
+|---|---|
+| 1 | `messages` 新增 `session_id`（UUID，可為 null）與索引；唯一限制由 `(sender_device_id, recipient_device_id, sequence)` 改為 `uq_messages_device_session_sequence` |
+
+多個 Server 行程同時啟動時以 PostgreSQL advisory lock 序列化 migration。
 
 ## users
 
@@ -37,19 +46,20 @@ docker compose up -d --build
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | id | UUID | 主鍵 |
-| type | varchar(16) | `message`、`key_exchange` |
+| type | varchar(16) | `message`；`key_exchange` 僅存在於舊資料，新的金鑰協商封包不寫入 |
 | version | integer | 1：Phase 1 明文；2：端對端加密信封 |
+| session_id | UUID | version 2 訊息所屬的 Session（UUIDv4），已建立索引；version 1 與舊資料為 null |
 | sender_id | UUID | FK users.id |
 | recipient_id | UUID | FK users.id |
 | sender_device_id | UUID | FK devices.id，version 1 為 null |
 | recipient_device_id | UUID | FK devices.id，version 1 為 null |
-| ciphertext | text | 密文（含 GCM tag）或金鑰協商封包的 Base64 |
+| ciphertext | text | 密文（含 GCM tag）的 Base64 |
 | nonce | varchar(64) | 12 bytes 的 Base64 |
 | sequence | numeric(20,0) | 1～2^64−1 |
 | signature | text | 64 bytes 的 Base64 |
 | created_at | timestamptz | 已建立索引 |
 
-唯一限制：`(sender_device_id, recipient_device_id, sequence)`。
+唯一限制 `uq_messages_device_session_sequence`：`(sender_device_id, recipient_device_id, session_id, sequence)`。
 
 ## 關聯
 
@@ -61,4 +71,4 @@ devices 1 ─── * messages (sender_device_id / recipient_device_id)
 
 ## Server 不持有的資料
 
-私鑰、Session Key、明文訊息、Ed25519 簽章驗證結果。Server 只儲存公鑰與密文信封。
+私鑰、Session Key、明文訊息、Ed25519 簽章驗證結果、金鑰協商封包。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。

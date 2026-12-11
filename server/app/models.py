@@ -38,7 +38,15 @@ class Device(Base):
 
 class Message(Base):
     __tablename__ = "messages"
-    __table_args__ = (UniqueConstraint("sender_device_id", "recipient_device_id", "sequence"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "sender_device_id",
+            "recipient_device_id",
+            "session_id",
+            "sequence",
+            name="uq_messages_device_session_sequence",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     type: Mapped[str] = mapped_column(String(16), default="message")
@@ -47,6 +55,7 @@ class Message(Base):
     recipient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
     sender_device_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("devices.id"), nullable=True, index=True)
     recipient_device_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("devices.id"), nullable=True, index=True)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     ciphertext: Mapped[str] = mapped_column(Text)
     nonce: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sequence: Mapped[int | None] = mapped_column(Numeric(20, 0), nullable=True)

@@ -49,9 +49,16 @@ def make_account(client):
     return factory
 
 
-def envelope(recipient: Account, recipient_device: dict, sequence: int = 1, **overrides) -> dict:
+def new_session_id() -> str:
+    return str(uuid.uuid4())
+
+
+def envelope(
+    recipient: Account, recipient_device: dict, sequence: int = 1, session_id: str | None = None, **overrides
+) -> dict:
     data = {
         "version": 2,
+        "session_id": session_id or new_session_id(),
         "recipient_id": recipient.id,
         "recipient_device_id": recipient_device["id"],
         "ciphertext": b64(48),
@@ -61,3 +68,58 @@ def envelope(recipient: Account, recipient_device: dict, sequence: int = 1, **ov
     }
     data.update(overrides)
     return {"v": 1, "type": "message", "data": data}
+
+
+def handshake(
+    kind: str,
+    session_id: str,
+    initiator: Account,
+    initiator_device: dict,
+    responder: Account,
+    responder_device: dict,
+    **overrides,
+) -> dict:
+    payload = {
+        "version": 2,
+        "type": kind,
+        "session_id": session_id,
+        "initiator_user_id": initiator.id,
+        "initiator_device_id": initiator_device["id"],
+        "responder_user_id": responder.id,
+        "responder_device_id": responder_device["id"],
+        "ephemeral_public_key": b64(32),
+        "init_hash": None if kind == "init" else b64(32),
+        "signature": b64(64),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def confirmation(session_id: str, role: str, **overrides) -> dict:
+    payload = {
+        "version": 2,
+        "type": "confirmation",
+        "session_id": session_id,
+        "role": role,
+        "transcript_hash": b64(32),
+        "proof": b64(32),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def key_exchange(recipient: Account, recipient_device: dict, payload: dict) -> dict:
+    return {
+        "v": 1,
+        "type": "key_exchange",
+        "data": {"recipient_id": recipient.id, "recipient_device_id": recipient_device["id"], "payload": payload},
+    }
+
+
+def non_canonical_base64(value: str) -> str:
+    """把 padding 前最後一個字元的未使用位元設為 1，解碼結果相同但非正規格式。"""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    body = value.rstrip("=")
+    padding = value[len(body):]
+    last = alphabet.index(body[-1]) | (0b1111 if padding == "==" else 0b11)
+    return body[:-1] + alphabet[last] + padding
