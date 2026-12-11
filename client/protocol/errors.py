@@ -145,3 +145,15 @@ class MessageAuthenticationError(MessageDecryptionError):
 
 class InvalidVerificationKeyError(SecureMessagingError):
     """Invalid Ed25519 verification public key."""
+
+
+class KeyExchangeFrameError(ProtocolError):
+    """Invalid key exchange WebSocket frame."""
+
+
+class KeyExchangeFrameValidationError(KeyExchangeFrameError):
+    """Invalid key exchange frame structure."""
+
+
+class KeyExchangeFrameIdentityError(KeyExchangeFrameError):
+    """Key exchange routing identity mismatch."""

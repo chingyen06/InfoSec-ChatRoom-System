@@ -57,6 +57,10 @@ from .errors import (
     MessageDecryptionError,
     MessageAuthenticationError,
     InvalidVerificationKeyError,
+
+    KeyExchangeFrameError,
+    KeyExchangeFrameValidationError,
+    KeyExchangeFrameIdentityError,
 )
 
 from .aad import build_aad
@@ -110,6 +114,11 @@ from .secure_messaging import (
 
     decrypt_secure_message,
     decrypt_secure_receive_frame,
+)
+
+from .handshake_frames import (
+    build_key_exchange_send_frame,
+    parse_key_exchange_receive_frame,
 )
 
 __all__ = [
@@ -206,4 +215,11 @@ __all__ = [
     "MessageDecryptionError",
     "MessageAuthenticationError",
     "InvalidVerificationKeyError",
+
+    "build_key_exchange_send_frame",
+    "parse_key_exchange_receive_frame",
+
+    "KeyExchangeFrameError",
+    "KeyExchangeFrameValidationError",
+    "KeyExchangeFrameIdentityError",
 ]
