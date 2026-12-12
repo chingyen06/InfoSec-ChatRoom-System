@@ -134,6 +134,19 @@ from .handshake_orchestrator import (
     HandshakeAction,
 )
 
+from .frame_dispatcher import (
+    FrameDispatcher,
+    TransportNotice,
+    UnverifiedMessage,
+    TrustedKeyResolver,
+)
+
+from .messaging_adapter import (
+    MessagingAdapter,
+    AuthenticatedMessage,
+    SenderEcho,
+)
+
 __all__ = [
     "AuthenticatedHeader",
     "SecureMessageEnvelope",
@@ -244,4 +257,13 @@ __all__ = [
 
     "HandshakeOrchestrator",
     "HandshakeAction",
+
+    "MessagingAdapter",
+    "AuthenticatedMessage",
+    "SenderEcho",
+
+    "FrameDispatcher",
+    "TransportNotice",
+    "UnverifiedMessage",
+    "TrustedKeyResolver",
 ]

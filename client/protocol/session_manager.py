@@ -162,6 +162,7 @@ class SessionManager:
         self._lock = RLock()
 
         self._close_callbacks = []
+        self._cleanup_pending = None
 
     @property
     def local_user_id(self) -> str:
@@ -401,6 +402,9 @@ class SessionManager:
                 session_id
             )
 
+            if self._cleanup_pending is not None:
+                self._cleanup_pending()
+
     def close_sessions_for_peer(
         self,
         peer_device_id: str,
@@ -410,11 +414,14 @@ class SessionManager:
 
             self._require_open_unlocked()
 
-            return (
-                self._registry.close_sessions_for_peer(
-                    peer_device_id
-                )
+            count = self._registry.close_sessions_for_peer(
+                peer_device_id
             )
+
+            if self._cleanup_pending is not None:
+                self._cleanup_pending()
+
+            return count
 
     def cleanup_inactive(
         self,
@@ -423,6 +430,9 @@ class SessionManager:
         with self._lock:
 
             self._require_open_unlocked()
+
+            if self._cleanup_pending is not None:
+                self._cleanup_pending()
 
             return self._registry.cleanup_inactive()
 
@@ -436,7 +446,7 @@ class SessionManager:
             self._closed = True
 
             closed_count = (
-                self._registry.close_all()
+                self._registry._shutdown()
             )
 
             self._registry.cleanup_inactive()
@@ -446,6 +456,7 @@ class SessionManager:
             )
 
             self._close_callbacks.clear()
+            self._cleanup_pending = None
 
             for callback in callbacks:
                 callback()

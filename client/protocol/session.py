@@ -256,6 +256,7 @@ class SecureSession:
 
         self._send_key: bytes | None = None
         self._receive_key: bytes | None = None
+        self._peer_signing_key = None
 
         self._confirmation_owner: object | None = None
 
@@ -307,6 +308,8 @@ class SecureSession:
         self._send_key = None
 
         self._receive_key = None
+
+        self._peer_signing_key = None
 
         self._confirmation_owner = None
 
@@ -679,6 +682,7 @@ class SessionRegistry:
         ] = {}
 
         self._used_ids: set[str] = set()
+        self._closed = False
 
         self._lock = RLock()
 
@@ -693,6 +697,9 @@ class SessionRegistry:
             )
 
         with self._lock:
+
+            if self._closed:
+                raise SessionStateError("session registry is closed")
 
             identity = session.identity
 
@@ -856,6 +863,14 @@ class SessionRegistry:
                     == peer_device_id
                 )
             )
+
+    def _shutdown(self) -> int:
+
+        with self._lock:
+
+            self._closed = True
+
+            return self.close_all()
 
     def close_all(self) -> int:
 

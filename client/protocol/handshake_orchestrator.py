@@ -53,6 +53,7 @@ from .errors import (
     InvalidSigningKeyError,
     InvalidVerificationKeyError,
     DuplicateSessionError,
+    SessionLimitError,
 )
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -134,6 +135,11 @@ class HandshakeOrchestrator:
         self._closed = False
 
         with self._manager._handshake_operation():
+
+            if self._manager._cleanup_pending is not None:
+                raise SessionStateError("manager already has an orchestrator")
+
+            self._manager._cleanup_pending = self._cleanup_pending
 
             self._manager._register_close_callback(
                 self._on_manager_closed
@@ -246,6 +252,8 @@ class HandshakeOrchestrator:
                 trusted_peer_signing_key
             )
 
+            self._require_capacity()
+
             session = (
                 self._manager.create_initiator_session(
 
@@ -335,6 +343,8 @@ class HandshakeOrchestrator:
                 raise DuplicateSessionError(
                     "handshake already pending"
                 )
+
+            self._require_capacity()
 
             session = (
                 self._manager.create_responder_session(
@@ -599,6 +609,13 @@ class HandshakeOrchestrator:
 
                 pending.confirmation = None
 
+                with session._lock:
+
+                    if session.state == SessionState.ACTIVE:
+                        session._peer_signing_key = (
+                            pending.trusted_peer_signing_key
+                        )
+
                 return self._action(
                     session,
                     frame,
@@ -633,26 +650,41 @@ class HandshakeOrchestrator:
 
             self._require_open()
 
-            inactive = [
-
-                session_id
-
-                for session_id, pending
-                in self._pending.items()
-
-                if pending.session.state
-                in TERMINAL_STATES
-            ]
-
-            for session_id in inactive:
-
-                self._abort_pending(
-                    session_id
-                )
+            count = self._cleanup_pending()
 
             self._manager.cleanup_inactive()
 
-            return len(inactive)
+            return count
+
+    def _cleanup_pending(self) -> int:
+        """Called under the manager lock, including on direct manager cleanup."""
+
+        inactive = [
+
+            session_id
+
+            for session_id, pending
+            in self._pending.items()
+
+            if pending.session.state
+            in TERMINAL_STATES
+        ]
+
+        for session_id in inactive:
+
+            self._abort_pending(
+                session_id
+            )
+
+        return len(inactive)
+
+    def _require_capacity(self) -> None:
+        # Pending sessions share the session lifetime. Never evict an active one.
+        if len(self._pending) >= 64:
+            self._cleanup_pending()
+
+            if len(self._pending) >= 64:
+                raise SessionLimitError("too many pending handshakes")
 
     def _on_manager_closed(self) -> None:
 
