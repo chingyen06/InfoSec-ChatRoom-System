@@ -28,6 +28,8 @@ from .errors import (
     SessionManagerClosedError,
 )
 
+from contextlib import contextmanager
+
 @dataclass(frozen=True, slots=True)
 class SessionInfo:
 
@@ -158,6 +160,8 @@ class SessionManager:
         self._closed = False
 
         self._lock = RLock()
+
+        self._close_callbacks = []
 
     @property
     def local_user_id(self) -> str:
@@ -427,7 +431,6 @@ class SessionManager:
         with self._lock:
 
             if self._closed:
-
                 return 0
 
             self._closed = True
@@ -438,4 +441,37 @@ class SessionManager:
 
             self._registry.cleanup_inactive()
 
+            callbacks = tuple(
+                self._close_callbacks
+            )
+
+            self._close_callbacks.clear()
+
+            for callback in callbacks:
+                callback()
+
             return closed_count
+
+    @contextmanager
+    def _handshake_operation(self):
+
+        with self._lock:
+
+            self._require_open_unlocked()
+
+            yield
+
+    def _register_close_callback(
+        self,
+        callback,
+    ) -> None:
+
+        with self._lock:
+
+            self._require_open_unlocked()
+
+            self._close_callbacks.append(
+                callback
+            )
+
+    

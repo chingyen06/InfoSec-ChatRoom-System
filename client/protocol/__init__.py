@@ -129,6 +129,11 @@ from .session_manager import (
     SessionInfo,
 )
 
+from .handshake_orchestrator import (
+    HandshakeOrchestrator,
+    HandshakeAction,
+)
+
 __all__ = [
     "AuthenticatedHeader",
     "SecureMessageEnvelope",
@@ -236,4 +241,7 @@ __all__ = [
 
     "AmbiguousSessionError",
     "SessionManagerClosedError",
+
+    "HandshakeOrchestrator",
+    "HandshakeAction",
 ]
