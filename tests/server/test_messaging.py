@@ -3,6 +3,7 @@ import json
 import uuid
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from starlette.websockets import WebSocketDisconnect
 
 from .conftest import b64, envelope, new_session_id, non_canonical_base64
@@ -203,3 +204,73 @@ def test_bad_token_and_foreign_device(make_account, client):
         with alice.ws(bob_device["id"]):
             pass
     assert closed.value.code == 4403
+
+
+def assert_nothing_queued(ws):
+    """以一個必定失敗的 frame 作為分界，確認之前沒有其他待收的 frame。"""
+    ws.send_text("sync")
+    assert ws.receive_json()["code"] == "invalid_message"
+
+
+def test_echo_only_to_sending_device(make_account):
+    alice, bob = make_account(), make_account()
+    alice_phone, alice_pc = alice.register_device("phone"), alice.register_device("pc")
+    bob_device = bob.register_device()
+    with alice.ws(alice_phone["id"]) as phone_ws, alice.ws(alice_pc["id"]) as pc_ws, bob.ws(bob_device["id"]):
+        message = envelope(bob, bob_device)
+        phone_ws.send_json(message)
+        assert phone_ws.receive_json()["type"] == "message"
+        assert_nothing_queued(pc_ws)
+
+
+def test_message_between_own_devices(make_account):
+    alice = make_account()
+    phone, pc = alice.register_device("phone"), alice.register_device("pc")
+    with alice.ws(phone["id"]) as phone_ws, alice.ws(pc["id"]) as pc_ws:
+        phone_ws.send_json(envelope(alice, pc))
+        received = pc_ws.receive_json()
+        assert phone_ws.receive_json() == received
+        assert_nothing_queued(phone_ws)
+        assert_nothing_queued(pc_ws)
+
+
+def test_resend_delivers_message_stored_while_offline(make_account):
+    alice, bob = make_account(), make_account()
+    alice_device, bob_device = alice.register_device(), bob.register_device()
+    message = envelope(bob, bob_device)
+    with alice.ws(alice_device["id"]) as alice_ws:
+        alice_ws.send_json(message)
+        first = alice_ws.receive_json()
+        with bob.ws(bob_device["id"]) as bob_ws:
+            alice_ws.send_json(message)
+            assert alice_ws.receive_json() == first
+            assert bob_ws.receive_json() == first
+            alice_ws.send_json(message)
+            assert alice_ws.receive_json() == first
+            assert_nothing_queued(bob_ws)
+
+
+def test_binary_and_deeply_nested_frames_keep_connection(make_account):
+    alice = make_account()
+    with alice.ws() as ws:
+        ws.send_bytes(b"{}")
+        assert ws.receive_json()["code"] == "invalid_message"
+        ws.send_text("[" * 100000)
+        assert ws.receive_json()["code"] == "invalid_message"
+        assert_nothing_queued(ws)
+
+
+def test_server_failure_returns_error_and_keeps_connection(make_account, monkeypatch):
+    alice, bob = make_account(), make_account()
+    alice_device, bob_device = alice.register_device(), bob.register_device()
+
+    def fail(*_args):
+        raise OperationalError("INSERT", {}, Exception("database unavailable"))
+
+    with alice.ws(alice_device["id"]) as ws:
+        message = envelope(bob, bob_device)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.api.messages._store_message", fail)
+            assert error_code(ws, message) == "server_error"
+        ws.send_json(message)
+        assert ws.receive_json()["type"] == "message"

@@ -5,7 +5,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Message
+from app.models import Message, utcnow
 from app.routing import RouteValidator, ServiceError
 from app.schemas import PROTOCOL_VERSION, MessageSend
 
@@ -52,6 +52,11 @@ class MessageService:
             return SaveResult(existing, created=False)
         self._session.refresh(message)
         return SaveResult(message, created=True)
+
+    def mark_delivered(self, message_id: uuid.UUID) -> None:
+        """記錄訊息已寫入收件端連線，之後的重送不再轉送。"""
+        self._session.get(Message, message_id).delivered_at = utcnow()
+        self._session.commit()
 
     def history(
         self,

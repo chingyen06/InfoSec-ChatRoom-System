@@ -61,3 +61,4 @@ class Message(Base):
     sequence: Mapped[int | None] = mapped_column(Numeric(20, 0), nullable=True)
     signature: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

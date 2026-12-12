@@ -69,11 +69,11 @@ def test_migration_preserves_data_and_replaces_constraint(legacy_schema):
         {"id": legacy_id, "user": user, "sender": sender, "recipient": recipient},
     )
 
-    assert SchemaMigrator().run_on(connection) == [1]
+    assert SchemaMigrator().run_on(connection) == [1, 2]
     assert SchemaMigrator().run_on(connection) == []
 
-    row = connection.execute(text("SELECT ciphertext, session_id FROM messages WHERE id = :id"), {"id": legacy_id}).one()
-    assert tuple(row) == ("old", None)
+    row = connection.execute(text("SELECT ciphertext, session_id, delivered_at FROM messages WHERE id = :id"), {"id": legacy_id}).one()
+    assert tuple(row) == ("old", None, None)
     assert constraint_names(connection) == {"uq_messages_device_session_sequence"}
 
     params = {"user": user, "sender": sender, "recipient": recipient}

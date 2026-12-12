@@ -33,7 +33,8 @@ OpenAPI 不描述 WebSocket，完整規則見 docs/API.md。`device_id` 為已�
   "data": { "recipient_id": "<uuid>", "recipient_device_id": "<uuid>", "payload": { "type": "init", "...": "..." } } }
 ```
 
-- 相同封包重送為冪等；同一 `(sender_device, recipient_device, session_id, sequence)` 的不同封包回 `duplicate_sequence`。
+- 加密訊息的 Sender Echo 只回給傳送裝置。
+- 相同封包重送為冪等，尚未送達過收件端時會補推；同一 `(sender_device, recipient_device, session_id, sequence)` 的不同封包回 `duplicate_sequence`。
 - 已使用加密裝置的使用者不可傳送明文（`downgrade_rejected`）。
 - token 無效：close code `4401`；裝置無效或已撤銷：close code `4403`。
 - 錯誤：`{"v": 1, "type": "error", "code": "<code>", "detail": "<訊息>"}`，code 見 docs/API.md。
