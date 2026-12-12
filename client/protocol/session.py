@@ -256,6 +256,7 @@ class SecureSession:
 
         self._send_key: bytes | None = None
         self._receive_key: bytes | None = None
+        self._peer_signing_key = None
 
         self._confirmation_owner: object | None = None
 
@@ -307,6 +308,8 @@ class SecureSession:
         self._send_key = None
 
         self._receive_key = None
+
+        self._peer_signing_key = None
 
         self._confirmation_owner = None
 
@@ -679,6 +682,7 @@ class SessionRegistry:
         ] = {}
 
         self._used_ids: set[str] = set()
+        self._closed = False
 
         self._lock = RLock()
 
@@ -693,6 +697,9 @@ class SessionRegistry:
             )
 
         with self._lock:
+
+            if self._closed:
+                raise SessionStateError("session registry is closed")
 
             identity = session.identity
 
@@ -823,3 +830,62 @@ class SessionRegistry:
         with self._lock:
 
             return len(self._sessions)
+
+    def find_for_peer(
+        self,
+        *,
+        peer_user_id: str,
+        peer_device_id: str,
+    ) -> tuple[SecureSession, ...]:
+
+        _validate_uuid(
+            peer_user_id,
+            "peer_user_id",
+        )
+
+        _validate_uuid(
+            peer_device_id,
+            "peer_device_id",
+        )
+
+        with self._lock:
+
+            return tuple(
+                session
+
+                for session in self._sessions.values()
+
+                if (
+                    session.identity.peer_user_id
+                    == peer_user_id
+
+                    and session.identity.peer_device_id
+                    == peer_device_id
+                )
+            )
+
+    def _shutdown(self) -> int:
+
+        with self._lock:
+
+            self._closed = True
+
+            return self.close_all()
+
+    def close_all(self) -> int:
+
+        closed = 0
+
+        with self._lock:
+
+            for session in self._sessions.values():
+
+                if session.state in TERMINAL_STATES:
+
+                    continue
+
+                session.close()
+
+                closed += 1
+
+        return closed

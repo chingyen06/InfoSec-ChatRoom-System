@@ -117,3 +117,51 @@ class ConfirmationIdentityError(ConfirmationError):
 
 class ConfirmationStateError(ConfirmationError):
     """Invalid key confirmation state."""
+
+
+class SecureMessagingError(ProtocolError):
+    """Base exception for secure messaging operations."""
+
+
+class MessageEncryptionError(SecureMessagingError):
+    """Secure message encryption or signing failed."""
+
+
+class InvalidPlaintextError(SecureMessagingError):
+    """Invalid plaintext type or size."""
+
+
+class InvalidSigningKeyError(SecureMessagingError):
+    """Invalid message signing key."""
+
+
+class MessageDecryptionError(SecureMessagingError):
+    """Secure message decryption failed."""
+
+
+class MessageAuthenticationError(MessageDecryptionError):
+    """Message signature or authentication tag is invalid."""
+
+
+class InvalidVerificationKeyError(SecureMessagingError):
+    """Invalid Ed25519 verification public key."""
+
+
+class KeyExchangeFrameError(ProtocolError):
+    """Invalid key exchange WebSocket frame."""
+
+
+class KeyExchangeFrameValidationError(KeyExchangeFrameError):
+    """Invalid key exchange frame structure."""
+
+
+class KeyExchangeFrameIdentityError(KeyExchangeFrameError):
+    """Key exchange routing identity mismatch."""
+
+
+class AmbiguousSessionError(SessionError):
+    """Multiple active sessions match the peer."""
+
+
+class SessionManagerClosedError(SessionStateError):
+    """The session manager has been closed."""

@@ -49,6 +49,21 @@ from .errors import (
     ConfirmationAuthenticationError,
     ConfirmationIdentityError,
     ConfirmationStateError,
+
+    SecureMessagingError,
+    MessageEncryptionError,
+    InvalidPlaintextError,
+    InvalidSigningKeyError,
+    MessageDecryptionError,
+    MessageAuthenticationError,
+    InvalidVerificationKeyError,
+
+    KeyExchangeFrameError,
+    KeyExchangeFrameValidationError,
+    KeyExchangeFrameIdentityError,
+
+    AmbiguousSessionError,
+    SessionManagerClosedError,
 )
 
 from .aad import build_aad
@@ -94,6 +109,42 @@ from .confirmation import (
     build_confirmation_input,
     generate_confirmation_proof,
     verify_confirmation_proof,
+)
+
+from .secure_messaging import (
+    encrypt_secure_message,
+    build_secure_send_frame,
+
+    decrypt_secure_message,
+    decrypt_secure_receive_frame,
+)
+
+from .handshake_frames import (
+    build_key_exchange_send_frame,
+    parse_key_exchange_receive_frame,
+)
+
+from .session_manager import (
+    SessionManager,
+    SessionInfo,
+)
+
+from .handshake_orchestrator import (
+    HandshakeOrchestrator,
+    HandshakeAction,
+)
+
+from .frame_dispatcher import (
+    FrameDispatcher,
+    TransportNotice,
+    UnverifiedMessage,
+    TrustedKeyResolver,
+)
+
+from .messaging_adapter import (
+    MessagingAdapter,
+    AuthenticatedMessage,
+    SenderEcho,
 )
 
 __all__ = [
@@ -177,4 +228,42 @@ __all__ = [
     "ConfirmationAuthenticationError",
     "ConfirmationIdentityError",
     "ConfirmationStateError",
+
+    "encrypt_secure_message",
+    "build_secure_send_frame",
+
+    "SecureMessagingError",
+    "MessageEncryptionError",
+    "InvalidPlaintextError",
+    "InvalidSigningKeyError",
+    "decrypt_secure_message",
+    "decrypt_secure_receive_frame",
+    "MessageDecryptionError",
+    "MessageAuthenticationError",
+    "InvalidVerificationKeyError",
+
+    "build_key_exchange_send_frame",
+    "parse_key_exchange_receive_frame",
+
+    "KeyExchangeFrameError",
+    "KeyExchangeFrameValidationError",
+    "KeyExchangeFrameIdentityError",
+
+    "SessionManager",
+    "SessionInfo",
+
+    "AmbiguousSessionError",
+    "SessionManagerClosedError",
+
+    "HandshakeOrchestrator",
+    "HandshakeAction",
+
+    "MessagingAdapter",
+    "AuthenticatedMessage",
+    "SenderEcho",
+
+    "FrameDispatcher",
+    "TransportNotice",
+    "UnverifiedMessage",
+    "TrustedKeyResolver",
 ]
