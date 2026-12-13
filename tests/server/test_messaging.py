@@ -1,9 +1,11 @@
+import base64
+import json
 import uuid
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from .conftest import b64, envelope
+from .conftest import b64, envelope, new_session_id, non_canonical_base64
 
 
 def test_legacy_plaintext_flow(make_account, client):
@@ -30,25 +32,12 @@ def test_encrypted_envelope_routed_to_device(make_account, client):
         assert data["sender_device_id"] == alice_device["id"]
         assert data["ciphertext"] == message["data"]["ciphertext"]
         assert data["sequence"] == 2**64 - 1
+        assert data["session_id"] == message["data"]["session_id"]
         assert alice_ws.receive_json()["data"]["id"] == data["id"]
         alice_ws.send_json(envelope(bob, bob_pc, sequence=1))
         assert pc_ws.receive_json()["data"]["recipient_device_id"] == bob_pc["id"]
     by_device = client.get(f"/messages?peer_id={alice.id}&device_id={bob_pc['id']}", headers=bob.headers).json()
     assert [m["sequence"] for m in by_device] == [1]
-
-
-def test_key_exchange_type_stored_and_filtered(make_account, client):
-    alice, bob = make_account(), make_account()
-    alice_device, bob_device = alice.register_device(), bob.register_device()
-    with alice.ws(alice_device["id"]) as ws:
-        handshake = envelope(bob, bob_device, sequence=1, ciphertext=b64(10))
-        handshake["type"] = "key_exchange"
-        ws.send_json(handshake)
-        assert ws.receive_json()["type"] == "key_exchange"
-        ws.send_json(envelope(bob, bob_device, sequence=2))
-        ws.receive_json()
-    only = client.get(f"/messages?peer_id={bob.id}&type=key_exchange", headers=alice.headers).json()
-    assert [m["type"] for m in only] == ["key_exchange"]
 
 
 def error_code(ws, payload) -> str:
@@ -73,6 +62,61 @@ def test_invalid_messages_rejected(make_account):
         assert ws.receive_json()["code"] == "invalid_message"
 
 
+def test_session_id_must_be_canonical_uuid_v4(make_account):
+    alice, bob = make_account(), make_account()
+    alice_device, bob_device = alice.register_device(), bob.register_device()
+    with alice.ws(alice_device["id"]) as ws:
+        message = envelope(bob, bob_device)
+        del message["data"]["session_id"]
+        assert error_code(ws, message) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, session_id=str(uuid.uuid1()))) == "invalid_message"
+        upper = new_session_id().upper()
+        assert error_code(ws, envelope(bob, bob_device, session_id=upper)) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, session_id=uuid.uuid4().hex)) == "invalid_message"
+
+
+def test_strict_json_and_types(make_account):
+    alice, bob = make_account(), make_account()
+    alice_device, bob_device = alice.register_device(), bob.register_device()
+    zeros = base64.b64encode(bytes(64)).decode()
+    with alice.ws(alice_device["id"]) as ws:
+        assert error_code(ws, envelope(bob, bob_device, signature=non_canonical_base64(zeros))) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, sequence="5")) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, sequence=True)) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, version="2")) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, version=3)) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, sender_id=alice.id)) == "invalid_message"
+        assert error_code(ws, envelope(bob, bob_device, sender_device_id=alice_device["id"])) == "invalid_message"
+        assert error_code(ws, {**envelope(bob, bob_device), "v": 2}) == "invalid_message"
+        raw = json.dumps(envelope(bob, bob_device))
+        for text in (
+            raw.replace('"sequence": 1', '"sequence": 1.0'),
+            raw.replace('"sequence": 1', '"sequence": NaN'),
+            raw.replace('"sequence": 1', '"sequence": 1, "sequence": 2'),
+            "[]",
+        ):
+            ws.send_text(text)
+            assert ws.receive_json()["code"] == "invalid_message"
+        ws.send_json(envelope(bob, bob_device))
+        assert ws.receive_json()["type"] == "message"
+
+
+def test_plaintext_downgrade_rejected(make_account):
+    alice, bob, carol = make_account(), make_account(), make_account()
+    alice_device = alice.register_device()
+    bob.register_device()
+    plaintext = {"recipient_id": carol.id, "ciphertext": "hello"}
+    with alice.ws(alice_device["id"]) as ws:
+        assert error_code(ws, plaintext) == "downgrade_rejected"
+        assert error_code(ws, {"v": 1, "type": "message", "data": {**plaintext, "version": 1}}) == "downgrade_rejected"
+    with alice.ws() as ws:
+        assert error_code(ws, plaintext) == "downgrade_rejected"
+    with carol.ws() as ws:
+        assert error_code(ws, {"recipient_id": bob.id, "ciphertext": "hello"}) == "downgrade_rejected"
+        smuggled = {"recipient_id": bob.id, "ciphertext": "hello", "session_id": new_session_id()}
+        assert error_code(ws, smuggled) == "invalid_message"
+
+
 def test_unknown_recipient_and_device(make_account):
     alice, bob = make_account(), make_account()
     alice_device, bob_device = alice.register_device(), bob.register_device()
@@ -95,12 +139,35 @@ def test_v2_requires_connection_device(make_account):
 def test_duplicate_sequence_rejected(make_account):
     alice, bob = make_account(), make_account()
     alice_device, bob_device = alice.register_device(), bob.register_device()
+    session = new_session_id()
     with alice.ws(alice_device["id"]) as ws:
-        ws.send_json(envelope(bob, bob_device, sequence=5))
+        ws.send_json(envelope(bob, bob_device, sequence=5, session_id=session))
         ws.receive_json()
-        assert error_code(ws, envelope(bob, bob_device, sequence=5)) == "duplicate_sequence"
-        ws.send_json(envelope(bob, bob_device, sequence=6))
+        assert error_code(ws, envelope(bob, bob_device, sequence=5, session_id=session)) == "duplicate_sequence"
+        ws.send_json(envelope(bob, bob_device, sequence=6, session_id=session))
         assert ws.receive_json()["type"] == "message"
+        ws.send_json(envelope(bob, bob_device, sequence=5))
+        assert ws.receive_json()["type"] == "message"
+
+
+def test_identical_resend_is_idempotent(make_account, client):
+    alice, bob = make_account(), make_account()
+    alice_device, bob_device = alice.register_device(), bob.register_device()
+    message = envelope(bob, bob_device, sequence=9)
+    with bob.ws(bob_device["id"]) as bob_ws, alice.ws(alice_device["id"]) as alice_ws:
+        alice_ws.send_json(message)
+        first = alice_ws.receive_json()
+        assert bob_ws.receive_json()["data"]["id"] == first["data"]["id"]
+        alice_ws.send_json(message)
+        again = alice_ws.receive_json()
+        assert again == first
+        alice_ws.send_json(envelope(bob, bob_device, sequence=10))
+        assert bob_ws.receive_json()["data"]["sequence"] == 10
+    history = client.get(f"/messages?peer_id={bob.id}", headers=alice.headers).json()
+    assert [m["sequence"] for m in history] == [9, 10]
+    session = message["data"]["session_id"]
+    by_session = client.get(f"/messages?peer_id={bob.id}&session_id={session}", headers=alice.headers).json()
+    assert [m["sequence"] for m in by_session] == [9]
 
 
 def test_revoked_devices(make_account, client):

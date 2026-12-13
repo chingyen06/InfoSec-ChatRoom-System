@@ -6,6 +6,7 @@ from fastapi.responses import HTMLResponse
 from app import models  # noqa: F401
 from app.api import auth, devices, health, messages
 from app.database import Base, database
+from app.migrations import SchemaMigrator
 
 DESCRIPTION = """
 端對端加密聊天室後端。Server 只儲存與轉發 `ciphertext`，不解讀內容。
@@ -14,24 +15,26 @@ DESCRIPTION = """
 `POST /login` 取得 JWT 後，以 `Authorization: Bearer <token>` 呼叫需認證的端點。
 
 ## WebSocket：`/ws?token=<token>&device_id=<uuid>`
-OpenAPI 不描述 WebSocket，格式如下。`device_id` 為已註冊且有效的裝置，端對端加密訊息（`version` 2）必須帶入。
+OpenAPI 不描述 WebSocket，完整規則見 docs/API.md。`device_id` 為已註冊且有效的裝置，加密訊息與金鑰協商必須帶入；
+`sender_id`、`sender_device_id` 由連線身分提供。
 
-Client 傳送：
+加密訊息（Member 3 `SecureMessageEnvelope.to_send_frame()`）：
 
 ```json
 { "v": 1, "type": "message",
-  "data": { "version": 2, "recipient_id": "<uuid>", "recipient_device_id": "<uuid>",
+  "data": { "version": 2, "session_id": "<uuidv4>", "recipient_id": "<uuid>", "recipient_device_id": "<uuid>",
             "ciphertext": "<base64>", "nonce": "<base64>", "sequence": 1, "signature": "<base64>" } }
 ```
 
-`type` 為 `message` 或 `key_exchange`。Phase 1 的扁平格式 `{"recipient_id", "ciphertext", "nonce"}` 仍可使用。
-
-Server 推送給收件人（指定 `recipient_device_id` 時僅該裝置）與傳送者的所有連線：
+金鑰協商（Init / Response / Confirmation，只轉送給指定裝置，不寫入歷史）：
 
 ```json
-{ "v": 1, "type": "message", "data": { "id": "<uuid>", "sender_device_id": "<uuid>", "...": "..." } }
+{ "v": 1, "type": "key_exchange",
+  "data": { "recipient_id": "<uuid>", "recipient_device_id": "<uuid>", "payload": { "type": "init", "...": "..." } } }
 ```
 
+- 相同封包重送為冪等；同一 `(sender_device, recipient_device, session_id, sequence)` 的不同封包回 `duplicate_sequence`。
+- 已使用加密裝置的使用者不可傳送明文（`downgrade_rejected`）。
 - token 無效：close code `4401`；裝置無效或已撤銷：close code `4403`。
 - 錯誤：`{"v": 1, "type": "error", "code": "<code>", "detail": "<訊息>"}`，code 見 docs/API.md。
 """
@@ -67,6 +70,7 @@ RAPIDOC_PAGE = """<!doctype html>
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(database.engine)
+    SchemaMigrator().run(database.engine)
     yield
 
 

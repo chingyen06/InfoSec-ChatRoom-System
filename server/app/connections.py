@@ -21,14 +21,18 @@ class ConnectionManager:
         if not sockets:
             del self._connections[user_id]
 
-    async def send_to_user(self, user_id: uuid.UUID, payload: dict, device_id: uuid.UUID | None = None) -> None:
+    async def send_to_user(self, user_id: uuid.UUID, payload: dict, device_id: uuid.UUID | None = None) -> int:
+        """回傳成功送達的連線數。"""
+        delivered = 0
         for websocket, socket_device in list(self._connections.get(user_id, {}).items()):
             if device_id is not None and socket_device != device_id:
                 continue
             try:
                 await websocket.send_json(payload)
+                delivered += 1
             except Exception:
                 self.remove(user_id, websocket)
+        return delivered
 
     async def close_device(self, device_id: uuid.UUID) -> None:
         for user_id, sockets in list(self._connections.items()):

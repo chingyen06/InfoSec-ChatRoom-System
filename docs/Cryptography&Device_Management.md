@@ -144,3 +144,31 @@ Sequence Number 範圍 1～2^64−1；Window Size 原型 64（允許 1～4096）
 - 建立資料回復生命週期及歷史訊息去重機制。
 - 預留 Recovery Authorization 與 Secure Key Transfer 介面。
 - 正式的備份加密、裝置授權及金鑰移轉將與 Member 3 共同開發。
+
+**Phase 3 開發前準備事項 — Member 3**
+
+目前 Phase 2 的 Secure Messaging Protocol 已初步完成，包含 Authenticated Key Exchange、Directional Session Keys、Mutual Key Confirmation、Replay Protection、Session Lifecycle Management 及 Messaging Adapter。
+
+為了後續進行 Device Identity & Trust Management，希望各組員先完成以下項目：
+
+**Member 1（Backend & Database）**
+- 修正 Sender Echo 與同帳號不同裝置的訊息轉送機制。
+- 完善 WebSocket 斷線、裝置離線及錯誤回應處理。
+- 確認 Session-based Message Storage 與冪等重送機制。
+- 更新相關 API 文件及整合測試。
+
+**Member 2（Client & Messaging）**
+- 完成 REST API 與 WebSocket Transport。
+- 串接 `MessagingAdapter`，完成金鑰協商及訊息加解密流程。
+- 完善 Device Initialization 與 Session Lifecycle 管理。
+- 更新本地資料庫，支援 Session ID 與完整加密封包。
+- 完成 Outbox、訊息重送、Sender Echo 比對及安全異常處理。
+- 完成 Client 與 Backend 的實際通訊測試。
+
+**Member 4（Secure Recovery）**
+- 確保 Backup、Recovery、Sync 支援 Version 2 加密封包。
+- 完整保留加密封包的安全關鍵欄位。
+- 完善歷史訊息去重及安全欄位衝突偵測機制。
+- 與 Member 2 確認本地資料庫及 MessageRepository 整合介面。
+- 維持未經授權的跨裝置恢復拒絕機制。
+- 正式裝置授權、安全金鑰儲存及金鑰移轉將於後續階段與 Member 3 共同開發。
