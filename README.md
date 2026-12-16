@@ -40,26 +40,39 @@ docker compose run --rm --no-deps server sh -c "pip install -q -r tests/server/r
 
 ## 客戶端
 
-需要 Python 3.12+，從專案根目錄執行。目前僅有啟動骨架，尚未接上聊天介面。
+Member 2 統一使用 Docker 內的 Python、Tk 與 WebSocket 依賴，本機只需 Docker 與瀏覽器。從專案根目錄執行：
 
 ```powershell
-python -m client --check-config              # 檢查設定
-python -m client                             # 建立或升級本地 SQLite 資料庫
-python -m client --help                      # 查看設定參數
-python -m unittest discover -s tests/client -v # 執行客戶端測試
+docker compose -f docker-compose.yml -f compose.member2.yml build client-test
+docker compose -f docker-compose.yml -f compose.member2.yml run --rm --no-deps client-test
+docker compose -f docker-compose.yml -f compose.member2.yml up -d client-demo
+docker compose -f docker-compose.yml -f compose.member2.yml up -d client-ui
+docker compose -f docker-compose.yml -f compose.member2.yml stop client-ui client-demo
 ```
+
+真實雙端整合驗收（獨立暫存資料庫，預設使用 `main` 的後端）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-backend.ps1
+
+
+離線展示：`http://localhost:6081/vnc.html?autoconnect=true&resize=scale`（`alice / demo1234`，資料僅暫存）。
+實際後端介面：`http://localhost:6080/vnc.html?autoconnect=true&resize=scale`，資料保存在 `member2-data` volume，停止服務仍保留。連接埠可用 `M2_DEMO_PORT`／`M2_UI_PORT` 調整。正式身分／信任提供者尚未設定，預設介面維持聊天未就緒。
 
 ## 目錄
 
 | 路徑 | 說明 |
 |---|---|
-| `client/ui/`、`client/application/` | 畫面與應用流程，目前為骨架 |
+| `client/ui/`、`client/application/` | 登入、裝置初始化、聊天與本地歷史流程 |
+| `client/Dockerfile.member2`、`compose.member2.yml`、`client/container/` | Member 2 共同執行環境、瀏覽器桌面與必要驗收 |
+| `compose.member2.integration.yml` | 獨立後端與暫存 PostgreSQL 整合驗收環境 |
 | `client/domain/` | 帳號範圍與訊息信封模型 |
-| `client/transport/` | 通訊介面，目前為骨架 |
+| `client/transport/` | REST 與 WebSocket 通訊 |
 | `client/storage/` | 本地 SQLite schema、版本升級與訊息儲存 |
-| `client/integrations/` | 其他成員模組的 adapters，目前為骨架 |
+| `client/integrations/` | MessagingAdapter 與其他成員介面適配 |
 | `client/config.py`、`client/logging_config.py` | 客戶端獨立設定與安全事件日誌 |
-| `tests/client/` | 客戶端設定、啟動、日誌與資料庫測試 |
+| `tests/client/` | 客戶端單元、隔離整合與 Tk 驗收 |
+| `tests/member2_backend/` | 真實後端雙端 P2 應用驗收 |
 | `server/app/api/` | REST 與 WebSocket 路由 |
 | `server/app/models.py` | 資料表定義 |
 | `server/app/schemas.py` | 請求與回應格式 |

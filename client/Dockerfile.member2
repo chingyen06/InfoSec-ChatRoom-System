@@ -1,0 +1,31 @@
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv python3-tk ca-certificates \
+    xvfb x11-utils x11vnc novnc websockify fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/client-env
+ENV PATH="/opt/client-env/bin:${PATH}" \
+    PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    DISPLAY=:99 CHAT_CLIENT_DATA_DIR=/data/client \
+    M2_DESKTOP_ORIGINS="http://localhost:6080 http://127.0.0.1:6080"
+
+WORKDIR /app
+COPY client/requirements.txt client/requirements-member2.txt client/requirements-member2.lock /opt/requirements/
+RUN python -m pip install --no-cache-dir -r /opt/requirements/requirements-member2.txt -c /opt/requirements/requirements-member2.lock \
+    && python -m pip freeze > /opt/requirements/resolved.txt \
+    && python -c "import tkinter, websockets; print('Tk', tkinter.Tcl().eval('info patchlevel'))"
+
+RUN useradd --uid 10001 --create-home --shell /bin/bash client \
+    && install -d -o client -g client /data/client \
+    && install -d -m 1777 /tmp/.X11-unix
+COPY client/ /app/client/
+COPY tests/ /app/tests/
+RUN chmod +x /app/client/container/run.sh
+USER client
+ENV CHAT_CLIENT_CONTAINER=1
+EXPOSE 6080
+ENTRYPOINT ["/bin/bash", "/app/client/container/run.sh"]
+CMD ["ui"]

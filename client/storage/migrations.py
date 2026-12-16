@@ -7,7 +7,10 @@ individually: sqlite3.executescript() can commit an existing transaction.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from client.storage.schema_v2 import backfill_message_metadata
 
 APPLICATION_ID = 0x49435232  # ICR2: identifies this client's database files.
 
@@ -28,6 +31,7 @@ class UnsupportedSchemaError(LocalDatabaseError):
 class Migration:
     version: int
     statements: tuple[str, ...]
+    backfill: Callable[[sqlite3.Connection], None] | None = None
 
 
 MIGRATIONS = (
@@ -177,6 +181,32 @@ MIGRATIONS = (
         )
         """,
     )),
+    Migration(2, (
+        "ALTER TABLE envelopes ADD COLUMN session_id TEXT",
+        "ALTER TABLE envelopes ADD COLUMN created_at_us INTEGER",
+        "ALTER TABLE outbox ADD COLUMN session_id TEXT",
+        "ALTER TABLE outbox ADD COLUMN created_at_us INTEGER",
+        """
+        CREATE INDEX idx_envelopes_conversation_utc
+        ON envelopes (server_url, account_id, peer_id, created_at_us, message_id)
+        """,
+        """
+        CREATE INDEX idx_envelopes_session_utc
+        ON envelopes (server_url, account_id, session_id, created_at_us, message_id)
+        """,
+        """
+        CREATE INDEX idx_envelopes_device_session_sequence
+        ON envelopes (server_url, account_id, sender_device_id, recipient_device_id, session_id, sequence)
+        """,
+        """
+        CREATE INDEX idx_outbox_device_session_sequence
+        ON outbox (server_url, account_id, sender_device_id, recipient_device_id, session_id, sequence)
+        """,
+        """
+        CREATE INDEX idx_outbox_state_utc
+        ON outbox (server_url, account_id, state, created_at_us, local_id)
+        """,
+    ), backfill=backfill_message_metadata),
 )
 
 SCHEMA_VERSION = MIGRATIONS[-1].version
@@ -212,11 +242,13 @@ def migrate(connection: sqlite3.Connection, migrations: tuple[Migration, ...] = 
                 continue
             for statement in migration.statements:
                 connection.execute(statement)
+            if migration.backfill is not None:
+                migration.backfill(connection)
             connection.execute(f"PRAGMA user_version = {migration.version}")
         if application_id == 0:
             connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
         connection.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError, OverflowError, RecursionError):
         connection.rollback()
         raise MigrationError("Local database schema upgrade failed") from None
     except BaseException:

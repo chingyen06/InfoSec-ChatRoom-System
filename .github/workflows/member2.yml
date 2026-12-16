@@ -1,0 +1,28 @@
+name: Member 2 container acceptance
+
+on:
+  pull_request:
+    paths:
+      - 'client/**'
+      - 'tests/client/**'
+      - 'compose.member2.yml'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+      - '.gitattributes'
+      - '.github/workflows/member2.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose without personal environment files
+        run: docker compose --env-file .env.example -f docker-compose.yml -f compose.member2.yml config --no-env-resolution --quiet
+      - name: Build the project runtime
+        run: docker build -f client/Dockerfile.member2 -t infosec-member2:ci .
+      - name: Require all client, GUI and local WebSocket tests
+        run: docker run --rm --network none infosec-member2:ci test
