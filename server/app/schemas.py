@@ -199,3 +199,25 @@ class WsFrame(BaseModel):
     v: StrictInt = Field(ge=FRAME_VERSION, le=FRAME_VERSION)
     type: Literal["message", "key_exchange"]
     data: dict
+
+
+class AuthProofData(BaseModel):
+    """`auth_proof` frame 的 data；綁定欄位一律由 Server 端紀錄決定，Client 只回傳 challenge_id 與簽章。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: UUIDv4
+    signature: StrictStr = Field(description="Ed25519 簽章，64 bytes 的標準 Base64")
+
+    @model_validator(mode="after")
+    def _check_signature(self) -> "AuthProofData":
+        check_base64_length(self.signature, "signature", SIGNATURE_BYTES)
+        return self
+
+
+class AuthProofFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    v: StrictInt = Field(ge=FRAME_VERSION, le=FRAME_VERSION)
+    type: Literal["auth_proof"]
+    data: AuthProofData

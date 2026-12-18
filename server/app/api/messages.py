@@ -9,13 +9,16 @@ from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
 from app.auth import get_current_user, token_service
+from app.connection_auth import DeviceAuthenticator
 from app.connections import WS_DEVICE_REVOKED, manager
 from app.database import database
 from app.devices import DeviceService
+from app.frames import error_frame, ws_frame
 from app.key_exchange import KeyExchangeRelay, RelayTarget, handshake_registry
 from app.messages import MessageService, SaveResult
 from app.models import User
 from app.routing import ServiceError
+<<<<<<< HEAD
 from app.schemas import (
     FRAME_VERSION,
     PROTOCOL_VERSION,
@@ -24,6 +27,9 @@ from app.schemas import (
     MessageSend,
     WsFrame,
 )
+=======
+from app.schemas import KeyExchangeSend, MessageOut, MessageSend, WsFrame
+>>>>>>> origin/member1-device-challenge-auth
 from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
@@ -51,14 +57,6 @@ def get_history(
     return MessageService(session).history(user.id, peer_id, device_id, type, session_id)
 
 
-def _frame(frame_type: str, data: dict) -> dict:
-    return {"v": FRAME_VERSION, "type": frame_type, "data": data}
-
-
-def _error(code: str, detail: str) -> dict:
-    return {"v": FRAME_VERSION, "type": "error", "code": code, "detail": detail}
-
-
 def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     raw = strict_json_loads(raw_text)
     if not isinstance(raw, dict):
@@ -71,14 +69,9 @@ def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     return MessageSend.model_validate(frame.data)
 
 
-def _open_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
+def _is_active_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
     with database.session_factory() as session:
-        service = DeviceService(session)
-        device = service.get_active_of_user(device_id, user_id)
-        if not device:
-            return False
-        service.touch(device)
-        return True
+        return DeviceService(session).get_active_of_user(device_id, user_id) is not None
 
 
 @dataclass(frozen=True)
@@ -129,8 +122,13 @@ class ConnectionHandler:
             if raw_text is None:
                 raise ValueError("binary frames are not supported")
             body = _parse_frame(raw_text)
+<<<<<<< HEAD
         except (ValueError, ValidationError, RecursionError):
             await self._websocket.send_json(_error("invalid_message", "invalid message"))
+=======
+        except (ValueError, ValidationError):
+            await self._websocket.send_json(error_frame("invalid_message", "invalid message"))
+>>>>>>> origin/member1-device-challenge-auth
             return
         try:
             if isinstance(body, KeyExchangeSend):
@@ -138,6 +136,7 @@ class ConnectionHandler:
             else:
                 await self._deliver_message(body)
         except ServiceError as error:
+<<<<<<< HEAD
             await self._websocket.send_json(_error(error.code, error.detail))
         except WebSocketDisconnect:
             raise
@@ -163,10 +162,23 @@ class ConnectionHandler:
         )
         if not already_received:
             await manager.send_to_user(self._user_id, frame, device_id)
+=======
+            await self._websocket.send_json(error_frame(error.code, error.detail))
+
+    async def _deliver_message(self, body: MessageSend) -> None:
+        payload, created = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
+        frame = ws_frame("message", payload)
+        if not created:
+            await self._websocket.send_json(frame)
+            return
+        await manager.send_to_user(body.recipient_id, frame, body.recipient_device_id)
+        if body.recipient_id != self._user_id:
+            await manager.send_to_user(self._user_id, frame)
+>>>>>>> origin/member1-device-challenge-auth
 
     async def _relay_key_exchange(self, body: KeyExchangeSend) -> None:
         target = await run_in_threadpool(_authorize_key_exchange, self._user_id, self._device_id, body)
-        frame = _frame(
+        frame = ws_frame(
             "key_exchange",
             {
                 "sender_id": str(self._user_id),
@@ -179,7 +191,7 @@ class ConnectionHandler:
         if not await manager.send_to_user(target.recipient_id, frame, target.recipient_device_id):
             raise ServiceError("device_offline", "recipient device is not connected")
         await self._websocket.send_json(
-            _frame("key_exchange_ack", {"session_id": str(target.session_id), "payload_type": target.payload_type})
+            ws_frame("key_exchange_ack", {"session_id": str(target.session_id), "payload_type": target.payload_type})
         )
 
 
@@ -189,15 +201,25 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     if not user_id:
         await websocket.close(code=WS_UNAUTHORIZED)
         return
-    if device_id is not None and not await run_in_threadpool(_open_device, user_id, device_id):
+    if device_id is not None and not await run_in_threadpool(_is_active_device, user_id, device_id):
         await websocket.close(code=WS_DEVICE_REVOKED)
         return
 
     await websocket.accept()
-    manager.add(user_id, websocket, device_id)
     handler = ConnectionHandler(websocket, user_id, device_id)
     try:
+<<<<<<< HEAD
         await handler.serve()
+=======
+        if device_id is None:
+            manager.add(user_id, websocket)  # 僅限 Phase 1 明文；加密 frame 需要 device_id
+        else:
+            manager.add_pending(user_id, websocket, device_id)
+            if not await DeviceAuthenticator(websocket, user_id, device_id).run():
+                return
+        while True:
+            await handler.handle(await websocket.receive_text())
+>>>>>>> origin/member1-device-challenge-auth
     except WebSocketDisconnect:
         pass
     finally:

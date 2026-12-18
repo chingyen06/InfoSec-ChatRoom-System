@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     postgres_port: int = 5432
     jwt_secret: str
     jwt_expire_minutes: int = 60
+    server_id: str = "infosec-chatroom"
+    device_challenge_ttl_seconds: int = 60
 
     @property
     def database_url(self) -> str:

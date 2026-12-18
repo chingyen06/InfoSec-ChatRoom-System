@@ -7,8 +7,10 @@ from pathlib import Path
 
 from client.application.identity import DeviceIdentity
 from client.application.provisioning import DeviceKeyMaterial
+from client.crypto.signature import sign_message
 from client.device._container import CorruptKeys, LockedKeys, MissingKeys, RevokedKeys, _open, _seal
 from client.device._files import _read, _transaction, _write
+from client.device._possession import DeviceChallenge
 from client.device._record import _generate
 from client.device.identity import DeviceError, DeviceState, validate_material, validate_scope
 from client.domain.context import AccountScope
@@ -99,7 +101,14 @@ class SecureDeviceProvider:
             raise DeviceError("Trusted key resolver required")
         return await asyncio.to_thread(self._with_binding, identity, revoke=False, resolver=resolve_key)
 
-    def _with_binding(self, identity, *, revoke, resolver=None):
+    async def sign_device_challenge(self, identity: DeviceIdentity, raw: bytes, *, connection_id: str) -> bytes:
+        """Local draft only. The expected connection must come from the caller's own context."""
+        if type(identity) is not DeviceIdentity:
+            raise DeviceError("Invalid device identity")
+        challenge = DeviceChallenge.parse(raw, identity.scope, identity.device_id, connection_id)
+        return await asyncio.to_thread(self._with_binding, identity, revoke=False, challenge=challenge)
+
+    def _with_binding(self, identity, *, revoke, resolver=None, challenge=None):
         if type(identity) is not DeviceIdentity:
             raise DeviceError("Invalid device identity")
         scope = identity.scope
@@ -116,5 +125,11 @@ class SecureDeviceProvider:
                 record.state.require_transition(DeviceState.REVOKED)
                 _write(path, _seal(record, secret, revoked=True))
                 return
+            if challenge is not None:
+                # Recheck expiry after waiting for the file lock and unlocking the key.
+                if (type(challenge) is not DeviceChallenge or challenge.scope != scope
+                        or challenge.device_id != identity.device_id):
+                    raise DeviceError("Device challenge mismatch")
+                return sign_message(record.e_key, challenge.signing_input())
             return MessagingAdapter(scope=scope, local_device_id=identity.device_id,
                                     signing_private_key=record.e_key, resolve_key=resolver)

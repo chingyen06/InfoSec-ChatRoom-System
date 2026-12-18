@@ -18,6 +18,17 @@ DESCRIPTION = """
 OpenAPI 不描述 WebSocket，完整規則見 docs/API.md。`device_id` 為已註冊且有效的裝置，加密訊息與金鑰協商必須帶入；
 `sender_id`、`sender_device_id` 由連線身分提供。
 
+裝置認證（Challenge-Response）：帶 `device_id` 的連線建立後，Server 先送 `auth_challenge`，
+Client 以裝置的 Ed25519 私鑰簽署後回 `auth_proof`，收到 `auth_ok` 之前不能收發任何訊息或金鑰協商封包。
+每次連線（含重連）都要重新認證；Challenge 為 32 bytes 隨機值，60 秒內有效且只能使用一次。
+
+```json
+{ "v": 1, "type": "auth_challenge", "data": { "version": 2, "purpose": "device_auth", "server_id": "<id>",
+  "account_id": "<uuid>", "device_id": "<uuid>", "connection_id": "<uuidv4>", "challenge_id": "<uuidv4>",
+  "challenge": "<base64 32 bytes>", "issued_at": 1893456000, "expires_at": 1893456060 } }
+{ "v": 1, "type": "auth_proof", "data": { "challenge_id": "<uuidv4>", "signature": "<base64 64 bytes>" } }
+```
+
 加密訊息（Member 3 `SecureMessageEnvelope.to_send_frame()`）：
 
 ```json
@@ -36,7 +47,7 @@ OpenAPI 不描述 WebSocket，完整規則見 docs/API.md。`device_id` 為已�
 - 加密訊息的 Sender Echo 只回給傳送裝置。
 - 相同封包重送為冪等，尚未送達過收件端時會補推；同一 `(sender_device, recipient_device, session_id, sequence)` 的不同封包回 `duplicate_sequence`。
 - 已使用加密裝置的使用者不可傳送明文（`downgrade_rejected`）。
-- token 無效：close code `4401`；裝置無效或已撤銷：close code `4403`。
+- token 無效或裝置認證失敗：close code `4401`；裝置無效或已撤銷：close code `4403`。
 - 錯誤：`{"v": 1, "type": "error", "code": "<code>", "detail": "<訊息>"}`，code 見 docs/API.md。
 """
 

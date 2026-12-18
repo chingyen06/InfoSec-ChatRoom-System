@@ -9,11 +9,25 @@ WS_DEVICE_REVOKED = 4403
 class ConnectionManager:
     def __init__(self):
         self._connections: dict[uuid.UUID, dict[WebSocket, uuid.UUID | None]] = defaultdict(dict)
+        # 已連線但尚未通過裝置認證；不接收任何轉送，只為了讓撤銷能關閉它們。
+        self._pending: dict[WebSocket, tuple[uuid.UUID, uuid.UUID]] = {}
 
     def add(self, user_id: uuid.UUID, websocket: WebSocket, device_id: uuid.UUID | None = None) -> None:
         self._connections[user_id][websocket] = device_id
 
+    def add_pending(self, user_id: uuid.UUID, websocket: WebSocket, device_id: uuid.UUID) -> None:
+        self._pending[websocket] = (user_id, device_id)
+
+    def authenticate(self, user_id: uuid.UUID, websocket: WebSocket) -> bool:
+        """pending → 已認證；連線在認證期間已被關閉（例如裝置撤銷）時回傳 False。"""
+        pending = self._pending.pop(websocket, None)
+        if pending is None or pending[0] != user_id:
+            return False
+        self.add(user_id, websocket, pending[1])
+        return True
+
     def remove(self, user_id: uuid.UUID, websocket: WebSocket) -> None:
+        self._pending.pop(websocket, None)
         sockets = self._connections.get(user_id)
         if sockets is None:
             return
@@ -35,6 +49,14 @@ class ConnectionManager:
         return delivered
 
     async def close_device(self, device_id: uuid.UUID) -> None:
+        for websocket, (_, pending_device) in list(self._pending.items()):
+            if pending_device != device_id:
+                continue
+            self._pending.pop(websocket, None)
+            try:
+                await websocket.close(code=WS_DEVICE_REVOKED)
+            except Exception:
+                pass
         for user_id, sockets in list(self._connections.items()):
             for websocket, socket_device in list(sockets.items()):
                 if socket_device != device_id:

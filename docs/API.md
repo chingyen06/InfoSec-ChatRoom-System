@@ -89,6 +89,7 @@ Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須�
 
 - token 無效：close code `4401`。
 - `device_id` 不存在、非本人或已撤銷：close code `4403`。
+- 帶 `device_id` 的連線必須先完成[裝置認證](#裝置認證challenge-response)，認證失敗：close code `4401`。
 - 傳送 `version` 2 訊息與金鑰協商封包必須帶 `device_id`。`sender_id`、`sender_device_id` 一律取自 token 與 `device_id`，Client 不得在 frame 中提供。
 - 同一使用者可同時開啟多條連線。
 
@@ -100,6 +101,108 @@ Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須�
 - 整數欄位（`v`、`version`、`sequence`）不接受字串或布林。
 - UUID 必須是小寫、含連字號的正規格式；`session_id` 必須是 UUIDv4。
 - Base64 必須是標準且正規化的編碼（重新編碼須與原字串相同）。
+
+### 裝置認證（Challenge-Response）
+
+帶 `device_id` 的連線在 WebSocket 建立後，必須用該裝置已登記的 Ed25519 私鑰證明身分，之後才能收發訊息與金鑰協商封包。每次連線（含重連）都要重新認證。不帶 `device_id` 的連線不做裝置認證，只能傳送 Phase 1 明文（有有效裝置的使用者仍會被 `downgrade_rejected`）。
+
+```
+Client                                   Server
+  |-- WS /ws?token=...&device_id=... ------>|  檢查 token、裝置有效（否則 4401 / 4403）
+  |<------------- auth_challenge ------------|  32 bytes 隨機值，60 秒內有效，只能使用一次
+  |-- auth_proof (簽章) -------------------->|  以裝置公鑰驗簽
+  |<------------- auth_ok -------------------|  之後才能收發 message / key_exchange
+```
+
+認證前連線處於 pending 狀態：不會收到任何轉送的資料，送出 `auth_proof` 以外的 frame 會收到 `auth_required` 並被關閉。
+
+**`auth_challenge`（Server → Client）**
+
+```json
+{
+  "v": 1,
+  "type": "auth_challenge",
+  "data": {
+    "version": 2,
+    "purpose": "device_auth",
+    "server_id": "infosec-chatroom",
+    "account_id": "<uuid>",
+    "device_id": "<uuid>",
+    "connection_id": "<uuidv4>",
+    "challenge_id": "<uuidv4>",
+    "challenge": "<base64, 32 bytes>",
+    "issued_at": 1893456000,
+    "expires_at": 1893456060
+  }
+}
+```
+
+| 欄位 | 說明 |
+|---|---|
+| `server_id` | Server 識別字串，由環境變數 `SERVER_ID` 設定（預設 `infosec-chatroom`），用來避免簽章被拿到其他 Server 重用 |
+| `account_id`、`device_id` | 連線的使用者與裝置；Client 簽章前必須確認與自己的身分相同 |
+| `connection_id` | Server 為這條連線產生的 UUIDv4；Challenge 只能在這條連線上使用 |
+| `challenge_id` | Challenge 的識別碼，`auth_proof` 以此指定要回應哪一個 |
+| `challenge` | 密碼學安全隨機的 32 bytes，標準 Base64 |
+| `issued_at`、`expires_at` | UTC 的 Unix 秒（整數）；有效期限 60 秒，環境變數 `DEVICE_CHALLENGE_TTL_SECONDS` 可調整 |
+
+**簽署內容**
+
+```
+signing_input = b"InfoSec-ChatRoom/v2/device-auth/signature\x00" || canonical_json(data)
+signature     = Ed25519.sign(device_private_key, signing_input)
+```
+
+- `data` 為 `auth_challenge` frame 的 `data` 物件，**逐欄位原樣**簽署，不得增減、不得重新排序或轉型。
+- `canonical_json`：物件 key 依字母排序、不含多餘空白（`separators=(",", ":")`）、`ensure_ascii=True`、禁止浮點數與 `NaN`；與 `client/protocol/canonical.py` 的規則相同。
+- 時間以整數秒表示，避免時間字串格式差異。
+- 網域標籤與訊息簽章（`.../message/signature`）不同，同一把 Ed25519 金鑰在其他用途下產生的簽章不能用於裝置認證。
+- 固定測試向量見 `tests/server/test_proof_verification.py::test_signing_input_matches_documented_vector`。
+
+**`auth_proof`（Client → Server）**
+
+```json
+{ "v": 1, "type": "auth_proof", "data": { "challenge_id": "<uuidv4>", "signature": "<base64, 64 bytes>" } }
+```
+
+只接受這兩個欄位。Server 依資料庫中的紀錄重建簽署內容（`server_id`、帳號、裝置、連線都來自 Server 紀錄），Client 無法指定綁定欄位。
+
+**`auth_ok`（Server → Client）**
+
+```json
+{ "v": 1, "type": "auth_ok", "data": { "device_id": "<uuid>", "connection_id": "<uuidv4>" } }
+```
+
+**Server 檢查（任一項不符即拒絕）**
+
+1. 裝置存在、屬於連線的使用者且狀態為 `active`。
+2. Challenge 存在，綁定的使用者、裝置、連線與目前連線完全相同。
+3. Challenge 尚未使用且未過期。Server 以單一 `UPDATE ... WHERE used_at IS NULL AND expires_at > now` 原子地標記為已使用；並行送出同一個 Challenge 時只有一個會成功。
+4. 簽章是該裝置已登記 Ed25519 公鑰對 `signing_input` 的有效簽章。
+
+Challenge 在驗簽**之前**就被消耗，所以簽章錯誤也會使該 Challenge 失效，不能重試；綁定不符（例如別條連線送出）不會消耗合法連線的 Challenge。
+
+**認證失敗**
+
+Server 送出錯誤 frame 後關閉連線。回應刻意不區分「Challenge 不存在」「綁定不符」「已使用」「簽章錯誤」，避免洩漏資訊。
+
+| code | close code | 原因 |
+|---|---|---|
+| `auth_required` | 4401 | 認證完成前送出 `auth_proof` 以外的 frame |
+| `auth_failed` | 4401 | Challenge 不存在、已使用、綁定不符，或簽章無效 |
+| `challenge_expired` | 4401 | Challenge 已過期，或 Client 在期限加 5 秒寬限內沒有回應 |
+| `invalid_message` | 4401 | `auth_proof` 格式不符（含多餘欄位、簽章長度不符） |
+| `device_revoked` | 4403 | 裝置在認證期間已被撤銷 |
+
+**撤銷**
+
+撤銷裝置時（`DELETE /devices/{id}`）：該裝置所有尚未使用的 Challenge 在同一個交易內失效；已認證與尚未認證的連線都以 close code `4403` 關閉；之後無法取得新的 Challenge。
+
+**實作備註**
+
+- 不需要新的 REST 端點：Challenge 綁定 WebSocket 的 `connection_id`，只能在連線內完成。
+- Challenge 狀態存在資料表 `device_challenges`（見 [DATABASE.md](DATABASE.md)），不需要 migration，過期資料在每次發放新 Challenge 時清除。連線是否已認證只存在 Server 記憶體（`ConnectionManager`），連線結束即消失，沒有額外的 Server Session 儲存。
+- 以上欄位與簽署規格是 Member 1 提出的實作，Canonical JSON、Domain Separation 標籤與 Base64 規則需與 Member 3 確認；Client 串接（Member 2）依本節實作。
 
 ### 加密訊息（`type: message`）
 
@@ -217,7 +320,7 @@ Client 傳送：
 
 ### 錯誤 frame
 
-連線不會中斷：
+除[裝置認證](#裝置認證challenge-response)失敗外，連線不會中斷：
 
 ```json
 { "v": 1, "type": "error", "code": "invalid_message", "detail": "invalid message" }
@@ -226,6 +329,7 @@ Client 傳送：
 | code | 原因 |
 |---|---|
 | `invalid_message` | JSON、欄位、型別、Base64、UUID、版本或長度範圍不符 |
+| `auth_required`、`auth_failed`、`challenge_expired` | 裝置認證失敗，錯誤後連線關閉，見[裝置認證](#裝置認證challenge-response) |
 | `recipient_not_found` | `recipient_id` 不存在 |
 | `device_not_found` | 傳送或收件裝置不存在，或不屬於對應使用者 |
 | `device_revoked` | 傳送或收件裝置已撤銷 |
@@ -240,7 +344,7 @@ Client 傳送：
 
 ### Server 的信任邊界
 
-Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、簽章驗證、指紋比對由 Client 負責。`version` 1 的 `ciphertext` 為明文，僅供 Phase 1 相容。
+Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、訊息與握手的簽章驗證、指紋比對由 Client 負責。Server 唯一驗證的簽章是裝置認證的 `auth_proof`，用的是該裝置已登記的 Ed25519 公鑰，目的是確認連線者持有裝置私鑰；它不代表 Server 背書公鑰的真實性（指紋仍須由 Client 以可信管道比對）。`version` 1 的 `ciphertext` 為明文，僅供 Phase 1 相容。
 
 ## 資料表
 
@@ -251,6 +355,7 @@ Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 
 | users | 帳號與 argon2id 密碼雜湊 |
 | devices | 使用者裝置與兩把公鑰、狀態 |
 | messages | 加密訊息的密文信封 |
+| device_challenges | 裝置認證的一次性 Challenge 與使用狀態 |
 | schema_migrations | 已套用的 migration 版本 |
 
 `backups` 與 Recovery 相關資料表於 Phase 4 新增。
