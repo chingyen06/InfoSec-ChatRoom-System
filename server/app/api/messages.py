@@ -18,18 +18,13 @@ from app.key_exchange import KeyExchangeRelay, RelayTarget, handshake_registry
 from app.messages import MessageService, SaveResult
 from app.models import User
 from app.routing import ServiceError
-<<<<<<< HEAD
 from app.schemas import (
-    FRAME_VERSION,
     PROTOCOL_VERSION,
     KeyExchangeSend,
     MessageOut,
     MessageSend,
     WsFrame,
 )
-=======
-from app.schemas import KeyExchangeSend, MessageOut, MessageSend, WsFrame
->>>>>>> origin/member1-device-challenge-auth
 from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
@@ -122,13 +117,8 @@ class ConnectionHandler:
             if raw_text is None:
                 raise ValueError("binary frames are not supported")
             body = _parse_frame(raw_text)
-<<<<<<< HEAD
         except (ValueError, ValidationError, RecursionError):
-            await self._websocket.send_json(_error("invalid_message", "invalid message"))
-=======
-        except (ValueError, ValidationError):
             await self._websocket.send_json(error_frame("invalid_message", "invalid message"))
->>>>>>> origin/member1-device-challenge-auth
             return
         try:
             if isinstance(body, KeyExchangeSend):
@@ -136,18 +126,17 @@ class ConnectionHandler:
             else:
                 await self._deliver_message(body)
         except ServiceError as error:
-<<<<<<< HEAD
-            await self._websocket.send_json(_error(error.code, error.detail))
+            await self._websocket.send_json(error_frame(error.code, error.detail))
         except WebSocketDisconnect:
             raise
         except Exception as error:
             # 例外訊息可能含封包內容，只記錄型別
             logger.error("frame handling failed: %s", type(error).__name__)
-            await self._websocket.send_json(_error("server_error", "temporary server error, retry later"))
+            await self._websocket.send_json(error_frame("server_error", "temporary server error, retry later"))
 
     async def _deliver_message(self, body: MessageSend) -> None:
         stored = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
-        frame = _frame("message", stored.payload)
+        frame = ws_frame("message", stored.payload)
         if stored.pending and await manager.send_to_user(body.recipient_id, frame, body.recipient_device_id):
             await run_in_threadpool(_mark_delivered, stored.id)
         await self._echo(body, frame, stored.pending)
@@ -162,19 +151,6 @@ class ConnectionHandler:
         )
         if not already_received:
             await manager.send_to_user(self._user_id, frame, device_id)
-=======
-            await self._websocket.send_json(error_frame(error.code, error.detail))
-
-    async def _deliver_message(self, body: MessageSend) -> None:
-        payload, created = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
-        frame = ws_frame("message", payload)
-        if not created:
-            await self._websocket.send_json(frame)
-            return
-        await manager.send_to_user(body.recipient_id, frame, body.recipient_device_id)
-        if body.recipient_id != self._user_id:
-            await manager.send_to_user(self._user_id, frame)
->>>>>>> origin/member1-device-challenge-auth
 
     async def _relay_key_exchange(self, body: KeyExchangeSend) -> None:
         target = await run_in_threadpool(_authorize_key_exchange, self._user_id, self._device_id, body)
@@ -208,18 +184,13 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     await websocket.accept()
     handler = ConnectionHandler(websocket, user_id, device_id)
     try:
-<<<<<<< HEAD
-        await handler.serve()
-=======
         if device_id is None:
             manager.add(user_id, websocket)  # 僅限 Phase 1 明文；加密 frame 需要 device_id
         else:
             manager.add_pending(user_id, websocket, device_id)
             if not await DeviceAuthenticator(websocket, user_id, device_id).run():
                 return
-        while True:
-            await handler.handle(await websocket.receive_text())
->>>>>>> origin/member1-device-challenge-auth
+        await handler.serve()
     except WebSocketDisconnect:
         pass
     finally:

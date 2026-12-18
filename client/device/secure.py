@@ -101,11 +101,12 @@ class SecureDeviceProvider:
             raise DeviceError("Trusted key resolver required")
         return await asyncio.to_thread(self._with_binding, identity, revoke=False, resolver=resolve_key)
 
-    async def sign_device_challenge(self, identity: DeviceIdentity, raw: bytes, *, connection_id: str) -> bytes:
-        """Local draft only. The expected connection must come from the caller's own context."""
+    async def sign_device_challenge(self, identity: DeviceIdentity, raw: bytes, *, connection_id: str,
+                                    server_id: str) -> bytes:
+        """Sign canonical auth_challenge data for a locally configured server and current connection."""
         if type(identity) is not DeviceIdentity:
             raise DeviceError("Invalid device identity")
-        challenge = DeviceChallenge.parse(raw, identity.scope, identity.device_id, connection_id)
+        challenge = DeviceChallenge.parse(raw, identity.scope, identity.device_id, connection_id, server_id=server_id)
         return await asyncio.to_thread(self._with_binding, identity, revoke=False, challenge=challenge)
 
     def _with_binding(self, identity, *, revoke, resolver=None, challenge=None):

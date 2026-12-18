@@ -21,8 +21,8 @@ def pending(monkeypatch):
     device, connection = str(uuid4()), str(uuid4())
     private, public = generate_ed25519_keypair()
     pins = {(scope, scope.account_id, device): public}
-    verifier = PendingDeviceProof(scope, device, connection, lambda *binding: pins.get(binding))
-    challenge = DeviceChallenge.parse(verifier.challenge_bytes, scope, device, connection)
+    verifier = PendingDeviceProof(scope, device, connection, lambda *binding: pins.get(binding), server_id="srv")
+    challenge = DeviceChallenge.parse(verifier.challenge_bytes, scope, device, connection, server_id="srv")
     return verifier, challenge, private, pins
 
 
@@ -41,19 +41,20 @@ def test_parallel_consumption(pending):
 def test_replay_to_fresh_challenge(pending):
     verifier, challenge, private, pins = pending
     another = PendingDeviceProof(challenge.scope, challenge.device_id, challenge.connection_id,
-                                 lambda *binding: pins.get(binding))
+                                 lambda *binding: pins.get(binding), server_id="srv")
     assert verifier.challenge_bytes != another.challenge_bytes
     signature = sign_message(private, challenge.signing_input())
     assert verifier.consume(signature, connection_id=challenge.connection_id)
     assert not another.consume(signature, connection_id=challenge.connection_id)
 
 
-@pytest.mark.parametrize("change", ["nonce", "server", "account", "device", "connection", "lifetime"])
+@pytest.mark.parametrize("change", ["nonce", "server", "account", "device", "connection", "challenge_id", "lifetime"])
 def test_modified_signed_fields(pending, change):
     verifier, challenge, private, _ = pending
     modified = {
         "nonce": replace(challenge, nonce=b"X" * 32),
-        "server": replace(challenge, scope=replace(challenge.scope, server_url="https://other.test")),
+        "server": replace(challenge, server_id="foreign"),
+        "challenge_id": replace(challenge, challenge_id=str(uuid4())),
         "account": replace(challenge, scope=replace(challenge.scope, account_id=uuid4())),
         "device": replace(challenge, device_id=str(uuid4())),
         "connection": replace(challenge, connection_id=str(uuid4())),
@@ -95,12 +96,15 @@ def test_verifier_fails_closed(pending, failure, monkeypatch):
     elif failure == "rollback":
         monkeypatch.setattr(possession, "time", lambda: 999)
     assert not verifier.consume(signature, connection_id=connection)
+    if failure == "wrong_connection":
+        assert verifier.consume(signature, connection_id=challenge.connection_id)
 
 
 def test_unknown_device_cannot_receive_challenge(pending):
     _, challenge, _, _ = pending
     with pytest.raises(InvalidChallenge):
-        PendingDeviceProof(challenge.scope, challenge.device_id, challenge.connection_id, lambda *_: None)
+        PendingDeviceProof(challenge.scope, challenge.device_id, challenge.connection_id, lambda *_: None,
+                           server_id="srv")
 
 
 def test_resolver_failure_cannot_be_retried(pending):
@@ -112,9 +116,10 @@ def test_resolver_failure_cannot_be_retried(pending):
             raise RuntimeError("resolver unavailable")
         return pins.get(key)
 
-    verifier = PendingDeviceProof(challenge.scope, challenge.device_id, challenge.connection_id, resolve)
+    verifier = PendingDeviceProof(challenge.scope, challenge.device_id, challenge.connection_id, resolve,
+                                  server_id="srv")
     issued = DeviceChallenge.parse(verifier.challenge_bytes, challenge.scope, challenge.device_id,
-                                   challenge.connection_id)
+                                   challenge.connection_id, server_id="srv")
     signature = sign_message(private, issued.signing_input())
     available = False
     assert not verifier.consume(signature, connection_id=challenge.connection_id)

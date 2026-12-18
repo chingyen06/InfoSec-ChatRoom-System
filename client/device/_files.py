@@ -30,7 +30,7 @@ def _inspect(path, *, directory=False, private=True):
     return info
 
 
-def _directory(root, scope):
+def _directory(root, scope, *, trust=False):
     validate_scope(scope)
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
@@ -40,7 +40,8 @@ def _directory(root, scope):
     if os.name == "nt" and (sys.version_info < (3, 13) or root.drive.startswith("\\\\")):
         raise DeviceError("Private local directory support required")
     encoded = json.dumps([scope.server_url, scope.account_id], separators=(",", ":")).encode()
-    return root / ("device-" + hashlib.sha256(encoded).hexdigest())
+    prefix = "trust-" if trust else "device-"
+    return root / (prefix + hashlib.sha256(encoded).hexdigest())
 
 
 @contextmanager
@@ -63,23 +64,23 @@ def _locked_file(path, create):
         yield
 
 
-def _read(path):
+def _read(path, *, limit=MAX_SIZE):
     try:
         info = _inspect(path)
         with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                                | getattr(os, "O_BINARY", 0)), "rb") as handle:
             if not os.path.samestat(info, os.fstat(handle.fileno())):
                 raise DeviceError("Key file changed")
-            blob = handle.read(MAX_SIZE + 1)
+            blob = handle.read(limit + 1)
     except FileNotFoundError:
         raise MissingKeys("Device key file missing") from None
-    if not blob or len(blob) > MAX_SIZE:
+    if not blob or len(blob) > limit:
         raise CorruptKeys("Invalid key file size")
     return blob
 
 
-def _write(path, blob, *, create=False):
-    if not blob or len(blob) > MAX_SIZE:
+def _write(path, blob, *, create=False, limit=MAX_SIZE):
+    if not blob or len(blob) > limit:
         raise CorruptKeys("Invalid key file size")
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
     temporary = Path(name)
@@ -112,9 +113,9 @@ def _write(path, blob, *, create=False):
 
 
 @contextmanager
-def _transaction(root, scope, *, create=False):
+def _transaction(root, scope, *, create=False, trust=False):
     try:
-        directory = _directory(root, scope)
+        directory = _directory(root, scope, trust=trust)
         if create:
             # 0700 also requests a private Windows ACL on Python 3.13+.
             directory.mkdir(mode=0o700)
@@ -126,7 +127,7 @@ def _transaction(root, scope, *, create=False):
                 return
         _inspect(directory, directory=True)
         with _locked_file(directory / "lock", create):
-            yield directory / "keys.v1"
+            yield directory / ("trust.v1" if trust else "keys.v1")
     except FileExistsError:
         raise DeviceError("Device storage already exists") from None
     except FileNotFoundError:

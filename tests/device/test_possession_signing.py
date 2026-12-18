@@ -25,14 +25,15 @@ def device(vault_root, monkeypatch):
     provider = SecureDeviceProvider(vault_root, lambda _: secret)
     material = asyncio.run(provider.provision(scope, "test"))
     identity = asyncio.run(provider.bind_device(material, str(uuid4())))
-    challenge = DeviceChallenge(scope, identity.device_id, str(uuid4()), os.urandom(32), 1000, 1060)
+    challenge = DeviceChallenge(scope, identity.device_id, str(uuid4()), os.urandom(32), 1000, 1060,
+                                "srv", str(uuid4()))
     public = deserialize_ed25519_public_key(decode_base64(material.ed25519_public_key))
     return provider, identity, challenge, public
 
 
 def sign(provider, identity, challenge):
     return asyncio.run(provider.sign_device_challenge(identity, challenge.encode(),
-                                                      connection_id=challenge.connection_id))
+                                                      connection_id=challenge.connection_id, server_id="srv"))
 
 
 def test_local_verifier_and_secure_provider_round_trip(device):
@@ -40,9 +41,10 @@ def test_local_verifier_and_secure_provider_round_trip(device):
     connection = challenge.connection_id
     # Pin the locally provisioned public key independently of the submitted proof.
     pins = {(identity.scope, identity.scope.account_id, identity.device_id): public}
-    verifier = PendingDeviceProof(identity.scope, identity.device_id, connection, lambda *key: pins.get(key))
+    verifier = PendingDeviceProof(identity.scope, identity.device_id, connection, lambda *key: pins.get(key),
+                                  server_id="srv")
     raw = verifier.challenge_bytes
-    signature = asyncio.run(provider.sign_device_challenge(identity, raw, connection_id=connection))
+    signature = asyncio.run(provider.sign_device_challenge(identity, raw, connection_id=connection, server_id="srv"))
     assert type(signature) is bytes and len(signature) == 64
     assert identity.x25519_key_ref.encode() not in raw
     assert identity.ed25519_key_ref.encode() not in raw
@@ -85,7 +87,8 @@ def test_refuse_unbound_device(vault_root, monkeypatch):
     scope = AccountScope("https://chat.test", uuid4())
     material = asyncio.run(provider.provision(scope, "test"))
     identity = DeviceIdentity(scope, uuid4(), material.x25519_key_ref, material.ed25519_key_ref)
-    challenge = DeviceChallenge(scope, identity.device_id, str(uuid4()), os.urandom(32), 1000, 1060)
+    challenge = DeviceChallenge(scope, identity.device_id, str(uuid4()), os.urandom(32), 1000, 1060,
+                                "srv", str(uuid4()))
     with pytest.raises(DeviceError):
         sign(provider, identity, challenge)
 
@@ -94,9 +97,9 @@ def test_mismatch_rejected_before_unlock(device, monkeypatch):
     provider, identity, challenge, _ = device
     monkeypatch.setattr(provider, "_unlock", lambda _: pytest.fail("unexpected unlock"))
     scope = identity.scope
-    for other in (replace(challenge, scope=replace(scope, server_url="https://foreign.test")),
+    for other in (replace(challenge, server_id="foreign"),
                   replace(challenge, scope=replace(scope, account_id=uuid4())),
                   replace(challenge, device_id=str(uuid4())), replace(challenge, connection_id=str(uuid4()))):
         with pytest.raises(InvalidChallenge):
             asyncio.run(provider.sign_device_challenge(identity, other.encode(),
-                                                       connection_id=challenge.connection_id))
+                                                       connection_id=challenge.connection_id, server_id="srv"))
