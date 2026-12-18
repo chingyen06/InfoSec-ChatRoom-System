@@ -13,6 +13,7 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 | 版本 | 變更 |
 |---|---|
 | 1 | `messages` 新增 `session_id`（UUID，可為 null）與索引；唯一限制由 `(sender_device_id, recipient_device_id, sequence)` 改為 `uq_messages_device_session_sequence` |
+| 2 | `messages` 新增 `delivered_at`（timestamptz，可為 null） |
 
 多個 Server 行程同時啟動時以 PostgreSQL advisory lock 序列化 migration。
 
@@ -58,6 +59,7 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 | sequence | numeric(20,0) | 1～2^64−1 |
 | signature | text | 64 bytes 的 Base64 |
 | created_at | timestamptz | 已建立索引 |
+| delivered_at | timestamptz | 首次寫入收件端連線的時間，未送達與舊資料為 null |
 
 唯一限制 `uq_messages_device_session_sequence`：`(sender_device_id, recipient_device_id, session_id, sequence)`。
 

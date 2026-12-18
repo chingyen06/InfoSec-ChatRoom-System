@@ -94,6 +94,7 @@ Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須�
 
 ### 解析規則
 
+- 只接受 text frame；binary frame 回 `invalid_message`。
 - JSON 必須為物件；拒絕重複 key、浮點數、`NaN`/`Infinity`，frame 上限 131072 字元。
 - `v` 必須是整數 `1`；`type` 為 `message` 或 `key_exchange`；所有物件不接受未定義欄位。
 - 整數欄位（`v`、`version`、`sequence`）不接受字串或布林。
@@ -121,7 +122,16 @@ Client 傳送（即 Member 3 `SecureMessageEnvelope.to_send_frame()`）：
 }
 ```
 
-Server 儲存後推送 `{"v": 1, "type": "message", "data": <MessageOut>}`：指定 `recipient_device_id` 時只推給該裝置的連線，否則推給收件人所有連線；另同步推送給傳送者的所有連線，傳送者以此確認已儲存並取得 `id` 與 `created_at`。
+Server 儲存後推送 `{"v": 1, "type": "message", "data": <MessageOut>}`：指定 `recipient_device_id` 時只推給該裝置的連線，否則推給收件人所有連線。
+
+Sender Echo 是傳送者收到的同一份 `message` frame，代表 Server 已儲存（不代表收件端已收到），並提供 `id` 與 `created_at`：
+
+| 訊息 | Echo 對象 |
+|---|---|
+| `version` 2 | 僅傳送裝置的連線；同帳號的其他裝置沒有該 Session，不會收到 |
+| `version` 1 | 傳送者的所有連線 |
+
+傳給自己另一台裝置的訊息，收件裝置與傳送裝置各收到一次。收件裝置離線時訊息照常儲存並回 Echo，不回錯誤；收件端由 `GET /messages` 取得，或由傳送者以相同封包重送。
 
 欄位規則（`version` 2）：
 
@@ -139,9 +149,12 @@ Server 儲存後推送 `{"v": 1, "type": "message", "data": <MessageOut>}`：指
 
 | 情況 | 結果 |
 |---|---|
-| 封包內容完全相同 | 冪等：不重複儲存、不再推送給收件人，只回傳既有的 `MessageOut`（相同 `id`）給該連線 |
+| 封包內容完全相同，尚未送達過收件端 | 冪等：不重複儲存，推送既有的 `MessageOut`（相同 `id`）給收件端，並回 Echo |
+| 封包內容完全相同，已送達過收件端 | 冪等：不重複儲存、不再推送給收件端，只回 Echo |
 | 封包內容不同 | 錯誤 `duplicate_sequence` |
 | 不同 `session_id` 使用相同 `sequence` | 視為不同訊息，正常儲存 |
+
+「送達」指 frame 已寫入至少一條收件端連線，非端對端回條；收件端可能重複收到同一封包，須以重放視窗丟棄。
 
 明文（`version` 1）：Phase 1 的扁平格式 `{"recipient_id", "ciphertext", "nonce"}` 仍可使用，但不得帶 `session_id`、`recipient_device_id`、`sequence`、`signature`。以下情況回 `downgrade_rejected`，禁止降級為明文：
 
@@ -223,6 +236,7 @@ Client 傳送：
 | `identity_mismatch` | 金鑰協商封包的身分或方向與連線、路由不符 |
 | `unknown_session` | `response` 或 `confirmation` 沒有對應的 `init` |
 | `session_conflict` | `session_id` 已綁定其他裝置組合 |
+| `server_error` | Server 暫時性失敗（如資料庫中斷）；封包可能已儲存，原封包重送即可 |
 
 ### Server 的信任邊界
 
