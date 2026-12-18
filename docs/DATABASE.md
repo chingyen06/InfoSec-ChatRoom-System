@@ -41,6 +41,26 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 
 唯一限制：`(user_id, ed25519_public_key)`。
 
+## device_challenges
+
+裝置認證（[API.md](API.md#裝置認證challenge-response)）的一次性 Challenge。由 `create_all` 建立，不需要 migration。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| id | UUID | 主鍵，即 `challenge_id` |
+| server_id | varchar(64) | 發放時的 Server 識別字串 |
+| user_id | UUID | FK users.id，已索引 |
+| device_id | UUID | FK devices.id，已索引 |
+| connection_id | UUID | 發放時的 WebSocket 連線識別碼，已索引 |
+| challenge | bytea | 32 bytes 隨機值，`octet_length(challenge) = 32`（`ck_device_challenges_length`） |
+| issued_at | timestamptz | 發放時間（整秒） |
+| expires_at | timestamptz | 到期時間（`issued_at` + 60 秒），已索引 |
+| used_at | timestamptz | 使用或失效時間，未使用為 null |
+
+- 消耗：`UPDATE ... SET used_at = now WHERE id = :id AND user_id/device_id/connection_id 相符 AND used_at IS NULL AND expires_at > now RETURNING ...`，單一陳述式，只有一個呼叫者會成功。
+- `used_at` 同時代表「已被使用」與「因裝置撤銷而失效」。
+- 到期資料在每次發放新 Challenge 時刪除（`expires_at <= now`）。
+
 ## messages
 
 | 欄位 | 型別 | 說明 |
@@ -65,10 +85,11 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 
 ```
 users 1 ─── * devices
+devices 1 ─── * device_challenges
 users 1 ─── * messages (sender_id / recipient_id)
 devices 1 ─── * messages (sender_device_id / recipient_device_id)
 ```
 
 ## Server 不持有的資料
 
-私鑰、Session Key、明文訊息、Ed25519 簽章驗證結果、金鑰協商封包。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。
+私鑰、Session Key、明文訊息、訊息與握手的 Ed25519 簽章驗證結果、金鑰協商封包。裝置認證的 Challenge 只保存隨機值與使用狀態，不保存簽章。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。

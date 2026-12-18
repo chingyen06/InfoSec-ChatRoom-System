@@ -2,11 +2,11 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.database import database
-from app.models import Device, User
+from app.models import Device, DeviceChallenge, User
 from app.schemas import DeviceRegister
 
 ACTIVE = "active"
@@ -65,6 +65,12 @@ class DeviceService:
         if device.status != REVOKED:
             device.status = REVOKED
             device.revoked_at = datetime.now(timezone.utc)
+            # 同一個交易內使未完成的 Challenge 失效，撤銷後不可能再完成認證。
+            self._session.execute(
+                update(DeviceChallenge)
+                .where(DeviceChallenge.device_id == device.id, DeviceChallenge.used_at.is_(None))
+                .values(used_at=device.revoked_at)
+            )
             self._session.commit()
             self._session.refresh(device)
         return device
