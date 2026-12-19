@@ -10,6 +10,7 @@ from client.application.browser import SessionView
 from client.application.device_initialization import DeviceInitStatus
 from client.application.directory import DeviceAvailability, PeerStatus
 from client.ui.chat_window import ChatWindowMixin
+from client.ui.recovery_window import RecoveryDialog
 
 
 class BrowserWindow(ChatWindowMixin):
@@ -23,6 +24,7 @@ class BrowserWindow(ChatWindowMixin):
         self._search_username = None
         self._closed = False
         self._demo = demo
+        self._recovery_dialog = None
         self._init_chat()
         root.title("InfoSec Chat")
         root.geometry("1100x780")
@@ -48,7 +50,9 @@ class BrowserWindow(ChatWindowMixin):
         self.identity = tk.StringVar()
         ttk.Label(header, textvariable=self.identity, justify="right").grid(row=0, column=1, rowspan=2, padx=12)
         self.logout_button = ttk.Button(header, text="登出", command=self.logout)
-        self.logout_button.grid(row=0, column=2, rowspan=2)
+        self.logout_button.grid(row=0, column=3, rowspan=2)
+        self.backup_button = ttk.Button(header, text="備份／恢復", command=self.open_recovery, state="disabled")
+        self.backup_button.grid(row=0, column=2, rowspan=2, padx=(0, 8))
         self.body = ttk.Frame(root, padding=(24, 0, 24, 8))
         self.body.grid(row=1, column=0, sticky="nsew")
         self.body.rowconfigure(0, weight=1)
@@ -194,10 +198,12 @@ class BrowserWindow(ChatWindowMixin):
         self.workspace.grid_remove()
         self.login_frame.grid(row=0, column=0, sticky="nsew")
         self.logout_button.configure(state="disabled")
+        self.backup_button.configure(state="disabled")
         self._login_busy(False)
         self.identity.set("離線展示" if self._demo else "尚未登入")
 
     def _clear_workspace(self):
+        self._close_recovery()
         self.session = self.peer_result = self.selected_peer = self.next_cursor = None
         self.history_rows.clear()
         self._clear_chat()
@@ -247,6 +253,7 @@ class BrowserWindow(ChatWindowMixin):
 
     def initialize_device(self):
         if self.session is not None:
+            self._close_recovery()
             self._clear_chat()
             # Initialization immediately retires the old binding, including on
             # network failure. Keep accepting later replies for that login.
@@ -324,6 +331,10 @@ class BrowserWindow(ChatWindowMixin):
             tree.insert("", "end", iid=device.device_id, values=(device.name, labels[device.availability], "待驗證"), tags=(device.availability.value,))
 
     def _reply(self, reply):
+        if reply.channel.startswith("recovery_"):
+            if self._recovery_dialog is not None:
+                self._recovery_dialog.reply(reply)
+            return
         if self._chat_reply(reply):
             return
         if reply.notice:
@@ -356,6 +367,7 @@ class BrowserWindow(ChatWindowMixin):
             self.login_frame.grid_remove()
             self.workspace.grid(row=0, column=0, sticky="nsew")
             self.logout_button.configure(state="normal")
+            self.backup_button.configure(state="normal")
             self.identity.set(f"{value.username}\n{value.context.scope.server_url}")
             self.status.set("已登入。可瀏覽本地歷史；聊天需先初始化並建立安全會話。")
             self.refresh_conversations()
@@ -428,12 +440,15 @@ class BrowserWindow(ChatWindowMixin):
             return
         for reply in self.worker.drain():
             self._reply(reply)
+        if self._recovery_dialog is not None and (self.session is None or self._recovery_dialog.context != self.session.context):
+            self._close_recovery()
         self._chat_tick()
         self._poll_id = self.root.after(40, self._poll)
 
     def close(self):
         if not self._closed:
             self._closed = True
+            self._close_recovery()
             self._clear_chat()
             self.password.set("")
             self.root.after_cancel(self._poll_id)
@@ -441,3 +456,15 @@ class BrowserWindow(ChatWindowMixin):
             self.details.trace_remove("write", self._details_trace)
             self.worker.close()
             self.root.destroy()
+
+    def open_recovery(self):
+        if self.session is None:
+            return
+        if self._recovery_dialog is None:
+            self._recovery_dialog = RecoveryDialog(self)
+        else:
+            self._recovery_dialog.window.lift()
+
+    def _close_recovery(self):
+        if self._recovery_dialog is not None:
+            self._recovery_dialog.close()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from client.application.auth import AuthService, AuthenticatedResult, AuthenticationRequired, StaleOperationError, UserProfile
 from client.application.context import ApplicationContractError, ContextStamp
+from client.application.backups import BackupService
 from client.application.directory import DirectoryService
 from client.application.device_initialization import DeviceInitializationService
 from client.application.lifecycle import LifecycleStatus, MessagingLifecycle
@@ -82,10 +83,11 @@ class BrowserApplication:
     """Use from the worker event loop; only credential-free DTOs reach the UI."""
 
     def __init__(self, settings: ClientSettings, *, client_factory=None, page_size: int = 50, identity_provider=None,
-                 security_provider=None, transport_factory=None):
+                 security_provider=None, transport_factory=None, backup_security_provider=None):
         self._settings = settings
         self._database = LocalDatabase(settings.data_dir / DATABASE_FILENAME)
         self._auth = AuthService(settings, **({"client_factory": client_factory} if client_factory else {}))
+        self._backups = BackupService(self._auth, self._database, settings.data_dir, security_provider=backup_security_provider)
         self._directory = DirectoryService(self._auth, self._database)
         self._recent = RecentHistoryService(self._auth, self._database)
         self._devices = DeviceInitializationService(self._auth, self._database, identity_provider)
@@ -108,6 +110,7 @@ class BrowserApplication:
         generation = self._server(server_url)
         await self._messaging.stop()
         await self._recent.drain()
+        await self._backups.drain()
         if generation != self._server_generation:
             raise StaleOperationError()
         session = await self._auth.login(username, password)
@@ -117,6 +120,7 @@ class BrowserApplication:
         generation = self._server(server_url)
         await self._messaging.stop()
         await self._recent.drain()
+        await self._backups.drain()
         if generation != self._server_generation:
             raise StaleOperationError()
         return await self._auth.register(username, password)
@@ -125,6 +129,19 @@ class BrowserApplication:
         self._auth.logout()
         await self._messaging.stop()
         await self._recent.drain()
+        await self._backups.drain()
+
+    async def backup_view(self, *, origin=None):
+        return await self._backups.view(origin=origin)
+
+    async def create_backup(self, backup_ref, *, origin=None):
+        return await self._backups.create(backup_ref, origin=origin)
+
+    async def preview_restore(self, backup_ref, *, origin=None):
+        return await self._backups.preview(backup_ref, origin=origin)
+
+    async def restore_backup(self, backup_ref, preview_id, *, origin=None):
+        return await self._backups.restore(backup_ref, preview_id, origin=origin)
 
     async def find_peer(self, username: str):
         return await self._directory.find_peer(username)
@@ -140,8 +157,10 @@ class BrowserApplication:
         if session is None:
             raise AuthenticationRequired()
         origin = session.context.stamp
+        self._backups.invalidate()
         await self._messaging.stop()
         await self._recent.drain()
+        await self._backups.drain()
         if not self._auth.accepts(origin):
             raise StaleOperationError()
         return await self._devices.initialize()
