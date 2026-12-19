@@ -338,3 +338,43 @@ class ApplicationBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bool(frames), self.backend_ref == "main")
         self.assertFalse(any(isinstance(event, (PlaintextReceived, EchoOutcome)) for event in other.events))
         self.assertEqual((await other.app.history(self.b.user_id, device_id=other.device_id)).value.rows, ())
+
+    async def test_live_backup_restore_does_not_transmit_or_reset_active_chat_session(self):
+        from client.application.backups import BackupStatus
+        from client.recovery.adapters.aesgcm_cipher import InMemoryDemoKeyProvider
+        from unittest.mock import patch
+
+        sid = await self.establish()
+        record = await self.send(self.a, self.b, sid, "恢復只新增本機歷史")
+        await self.received(self.b, "恢復只新增本機歷史")
+        client = self.b
+        keys = InMemoryDemoKeyProvider()
+        keys.create_ephemeral_key(client.user_id)
+        class BackupFixture:
+            async def backup_keys(self, context):
+                return keys if (context.scope, context.device_id) == (client.scope, client.device_id) else None
+        client.app._backups._security = BackupFixture()
+        self.assertEqual((await client.app.create_backup("live.enc")).value.status, BackupStatus.BACKED_UP)
+        with closing(client.app._database.connect()) as db:
+            with db:
+                db.execute("DELETE FROM envelopes WHERE message_id=?", (record.server_message_id,))
+        adapter = client.provider.adapters[-1]
+        before = adapter.get_session_info(sid)
+        frames = tuple(len(wire.attempts) for peer in (self.a, self.b) for wire in peer.wires)
+        with patch.object(adapter, "receive_frame", side_effect=AssertionError("restore invoked chat decryption")), \
+             patch.object(adapter, "encrypt_for_peer", side_effect=AssertionError("restore invoked chat encryption")):
+            preview = (await client.app.preview_restore("live.enc")).value
+            self.assertEqual((preview.status, preview.inserted), (BackupStatus.PREVIEW_READY, 1))
+            restored = (await client.app.restore_backup("live.enc", preview.preview_id)).value
+            self.assertEqual((restored.status, restored.inserted), (BackupStatus.RESTORED, 1))
+        after = adapter.get_session_info(sid)
+        self.assertEqual(after, before)
+        self.assertEqual(tuple(len(wire.attempts) for peer in (self.a, self.b) for wire in peer.wires), frames)
+        update = await self.update(client)
+        self.assertFalse(any(isinstance(event, PlaintextReceived) for event in update.batch.events))
+        with closing(client.app._database.connect()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+            self.assertEqual(tuple(db.execute("SELECT verification_state,decryption_state,is_read FROM message_states").fetchone()),
+                             ("pending", "pending", 0))
+        await self.send(self.a, self.b, sid, "恢復後原會話繼續收發")
+        await self.received(self.b, "恢復後原會話繼續收發")
