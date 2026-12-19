@@ -84,10 +84,16 @@ class Participant:
             assert (await self.runtime.start(config)).status is LifecycleStatus.CONNECTED
             return
 
+        self.auth, self.connector = auth, connector
+        await self.connect(cleanup)
+
+    async def connect(self, cleanup):
+        self.active.clear()
         self.service = HandshakeService(
-            login, identity, directory=self.directory, transport=WebSocketTransport(config, connector=connector),
-            security_provider=TrustedHandshakeProvider(keys, TrustResolver(self.store)),
-            is_current=auth.accepts, event_sink=self,
+            self.auth.current_session.context, self.identity, directory=self.directory,
+            transport=WebSocketTransport(self.config, connector=self.connector),
+            security_provider=TrustedHandshakeProvider(self.keys, TrustResolver(self.store)),
+            is_current=self.auth.accepts, event_sink=self,
         )
         cleanup.push_async_callback(self.service.close)
         await self.service.connect()
