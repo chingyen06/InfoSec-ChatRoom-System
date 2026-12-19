@@ -19,6 +19,7 @@ from client.application.context import ContextStamp
 from client.device.authentication import authenticate_device
 from client.device.secure import SecureDeviceProvider
 from client.domain.context import AccountScope
+from client.protocol import ProtocolError
 from client.transport.websocket_backend import WebSocketFailure, connect_websocket
 
 
@@ -90,10 +91,17 @@ async def _exercise(endpoint, server_id, vault_root):
             try:
                 connections.add(await authenticate_device(ws, context, identity, provider, server_id=server_id))
                 if attempt == 1:
+                    adapter = await provider.create_adapter(identity, lambda *_: None)
                     (await http.delete(f"/devices/{device_id}")).raise_for_status()
                     with pytest.raises(WebSocketFailure) as closed:
                         await ws.recv()
                     assert closed.value.close_code == 4403
+                    assert closed.value.kind == "device_unavailable"
+                    await provider.suspend(identity)
+                    with pytest.raises(ProtocolError):
+                        adapter.start_handshake(peer_user_id=str(uuid4()), peer_device_id=str(uuid4()))
+                    assert adapter._handshake._signing_private_key is None
+                    assert await provider.load_identity(scope) == identity
             finally:
                 await ws.close()
         assert len(connections) == 2

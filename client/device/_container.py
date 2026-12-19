@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from client.application.identity import DeviceIdentity
 from client.application.provisioning import DeviceKeyMaterial
 from client.crypto import encryption, key_manager
+from client.crypto.serialization import decode_base64
 from client.device._record import _Record
 from client.device.identity import DeviceError, DeviceState, validate_material
 
@@ -78,7 +79,7 @@ def _seal(record, secret, *, revoked=False):
     return aad + b"\n" + nonce + ciphertext
 
 
-def _open(blob, scope, secret, *, already_revoked=None):
+def _open(blob, scope, secret, *, already_revoked=None, verification_device=None):
     try:
         if len(blob) > MAX_SIZE:
             raise ValueError
@@ -99,6 +100,10 @@ def _open(blob, scope, secret, *, already_revoked=None):
             raise ValueError
         key = _derive(secret, salt)
         payload = encryption.decrypt_message(key, data[:12], data[12:], aad)
+        if verification_device is not None:
+            if identity is None or identity.device_id != verification_device:
+                raise ValueError
+            return key_manager.deserialize_ed25519_public_key(decode_base64(material.ed25519_public_key))
         if revoked:
             if identity == already_revoked:
                 return None

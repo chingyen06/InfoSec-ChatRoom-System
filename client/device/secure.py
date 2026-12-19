@@ -10,6 +10,7 @@ from client.application.provisioning import DeviceKeyMaterial
 from client.crypto.signature import sign_message
 from client.device._container import CorruptKeys, LockedKeys, MissingKeys, RevokedKeys, _open, _seal
 from client.device._files import _read, _transaction, _write
+from client.device._live import _BoundAdapter, _suspend
 from client.device._possession import DeviceChallenge
 from client.device._record import _generate
 from client.device.identity import DeviceError, DeviceState, validate_material, validate_scope
@@ -66,6 +67,19 @@ class SecureDeviceProvider:
     async def load_material(self, scope: AccountScope) -> DeviceKeyMaterial | None:
         return await asyncio.to_thread(self._load, scope, identity_only=False)
 
+    async def load_verification_key(self, scope: AccountScope, device_id: str):
+        """Read the authenticated Ed25519 public key for historical signatures only."""
+        if type(device_id) is not str:
+            raise DeviceError("Invalid device identifier")
+
+        def read_public():
+            with _transaction(self._root, scope) as path:
+                if path is None:
+                    raise MissingKeys("Device not provisioned")
+                return _open(_read(path), scope, self._secret(scope), verification_device=device_id)
+
+        return await asyncio.to_thread(read_public)
+
     async def bind_device(self, material: DeviceKeyMaterial, device_id: str) -> DeviceIdentity:
         if type(material) is not DeviceKeyMaterial:
             raise DeviceError("Invalid device material")
@@ -93,8 +107,25 @@ class SecureDeviceProvider:
             return identity
 
     async def revoke(self, identity: DeviceIdentity) -> None:
-        """Persist an explicit local revocation. Existing sessions need separate invalidation."""
-        await asyncio.to_thread(self._with_binding, identity, revoke=True)
+        """Retire live adapters in this process and persist an explicit local revocation."""
+        await asyncio.to_thread(self._retire, identity, persist=True)
+
+    async def suspend(self, identity: DeviceIdentity) -> None:
+        """Retire live uses on a server hint without persisting a local decision."""
+        await asyncio.to_thread(self._retire, identity, persist=False)
+
+    def _retire(self, identity, *, persist):
+        if type(identity) is not DeviceIdentity:
+            raise DeviceError("Invalid device identity")
+        try:
+            if persist:
+                return self._with_binding(identity, revoke=True)
+            with _transaction(self._root, identity.scope):
+                _suspend(self._root, identity)
+        except DeviceError:
+            # A missing lock or failed write must not leave live signing handles usable.
+            _suspend(self._root, identity)
+            raise
 
     async def create_adapter(self, identity: DeviceIdentity, resolve_key: TrustedKeyResolver) -> MessagingAdapter:
         if not callable(resolve_key):
@@ -114,6 +145,8 @@ class SecureDeviceProvider:
             raise DeviceError("Invalid device identity")
         scope = identity.scope
         with _transaction(self._root, scope) as path:
+            if revoke:
+                _suspend(self._root, identity)
             if path is None:
                 raise MissingKeys("Device not provisioned")
             secret = self._secret(scope)
@@ -132,5 +165,4 @@ class SecureDeviceProvider:
                         or challenge.device_id != identity.device_id):
                     raise DeviceError("Device challenge mismatch")
                 return sign_message(record.e_key, challenge.signing_input())
-            return MessagingAdapter(scope=scope, local_device_id=identity.device_id,
-                                    signing_private_key=record.e_key, resolve_key=resolver)
+            return _BoundAdapter(path, identity, record.e_key, resolver)

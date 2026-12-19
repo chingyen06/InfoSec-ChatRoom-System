@@ -6,6 +6,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from client.application.identity import DeviceIdentity
 from client.crypto.key_manager import serialize_public_key
+from client.device.identity import DeviceError
 from client.device.secure import SecureDeviceProvider
 from client.device.trust import TrustError
 from client.device.trust_resolver import TrustResolver
@@ -22,7 +23,16 @@ class TrustedHandshakeProvider:
         self._trust = trust
 
     async def confirm_key(self, scope, candidate):
-        return await self._trust.confirm_key(scope, candidate)
+        key = await self._trust.confirm_key(scope, candidate)
+        if key is None:
+            return None
+        try:
+            if await self._keys.load_identity(scope) is not None:
+                return self._trust.resolve_key(scope, candidate.user_id, candidate.device_id)
+        except DeviceError:
+            pass
+        self._trust.invalidate()
+        return None
 
     async def create_adapter(self, identity: DeviceIdentity, resolve_key: TrustedKeyResolver):
         if (type(identity) is not DeviceIdentity or identity.scope != self._trust.store.scope
@@ -46,6 +56,16 @@ class _TrustedAdapter:
     def bind(self, adapter):
         self._adapter = adapter
         self._trust._attach(self)
+        adapter._binding.close = self._suspend
+        if adapter._binding.stopped.is_set():
+            self._suspend()
+            raise TrustError("Local device unavailable")
+
+    def _suspend(self):
+        try:
+            self._trust.invalidate()
+        finally:
+            self.close()
 
     def _current(self, scope, user, device):
         key = self._trust.resolve_key(scope, user, device)
@@ -75,6 +95,9 @@ class _TrustedAdapter:
                     cache.clear()
                 else:
                     cache.remove(*peer)
+            if self._adapter._binding.stopped.is_set():
+                self._peers.clear()
+                return
             for user, device in tuple(self._peers):
                 if peer is None or (user, device) == peer:
                     self.invalidate_peer(device)
@@ -88,12 +111,25 @@ class _TrustedAdapter:
         return stale
 
     def _run(self, operation, *args, **kwargs):
+        try:
+            return self._checked(operation, *args, **kwargs)
+        except SessionKeyError:
+            if self._adapter._binding.stopped.is_set():
+                self._suspend()
+            elif not self._trust._storage_current():
+                self._trust.invalidate()
+            raise
+
+    def _checked(self, operation, *args, **kwargs):
         with self._lock:
+            if not self._trust._storage_current():
+                raise SessionKeyError("Trust store changed")
             self._expire()
             result = operation(*args, **kwargs)
             # Trust may expire or be withdrawn during signature or AEAD verification.
-            if self._expire():
+            if self._expire() or not self._trust._storage_current():
                 raise SessionKeyError("Peer trust changed during operation")
+            self._adapter._check_binding()
             return result
 
     def start_handshake(self, *, peer_user_id, peer_device_id):

@@ -7,9 +7,11 @@ from client.application.context import ContextStamp
 from client.application.identity import DeviceIdentity
 from client.crypto.serialization import encode_base64
 from client.crypto.signature import SIGNATURE_LENGTH
+from client.device._live import _Binding
 from client.device.identity import DeviceError
 from client.device.secure import SecureDeviceProvider
 from client.protocol.canonical import canonical_json_bytes, strict_json_loads
+from client.transport.websocket_backend import WebSocketFailure
 
 
 _REJECTIONS = {"auth_required", "auth_failed", "challenge_expired", "invalid_message", "device_revoked"}
@@ -55,21 +57,34 @@ async def authenticate_device(socket, context: ContextStamp, identity: DeviceIde
         if (type(context) is not ContextStamp or type(identity) is not DeviceIdentity
                 or context.scope != identity.scope or context.device_id != identity.device_id):
             raise AuthenticationRejected("auth_failed")
+        binding = _Binding(provider._root, identity) if isinstance(provider, SecureDeviceProvider) else None
         async with asyncio.timeout(65):
             challenge = _data(await socket.recv(), "auth_challenge")
             connection_id = challenge.get("connection_id")
             signature = await provider.sign_device_challenge(
                 identity, canonical_json_bytes(challenge), connection_id=connection_id, server_id=server_id,
             )
-            if type(signature) is not bytes or len(signature) != SIGNATURE_LENGTH:
+            if (type(signature) is not bytes or len(signature) != SIGNATURE_LENGTH
+                    or binding is not None and binding.stopped.is_set()):
                 raise AuthenticationRejected("auth_failed")
             proof = {"challenge_id": challenge["challenge_id"], "signature": encode_base64(signature)}
             await socket.send(canonical_json_bytes({"v": 1, "type": "auth_proof", "data": proof}).decode("ascii"))
             result = _data(await socket.recv(), "auth_ok")
-            if result != {"device_id": identity.device_id, "connection_id": connection_id}:
+            if (result != {"device_id": identity.device_id, "connection_id": connection_id}
+                    or binding is not None and binding.stopped.is_set()):
                 raise AuthenticationRejected("auth_failed")
+            if binding is not None:
+                # Another process can revoke the device while auth_ok is in flight.
+                if await provider.load_identity(identity.scope) != identity or binding.stopped.is_set():
+                    raise AuthenticationRejected("auth_failed")
             accepted = True
             return connection_id
+    except (AuthenticationRejected, WebSocketFailure) as error:
+        unavailable = (error.code == "device_revoked" if isinstance(error, AuthenticationRejected)
+                       else error.close_code == 4403)
+        if unavailable and isinstance(provider, SecureDeviceProvider):
+            await provider.suspend(identity)
+        raise
     finally:
         if not accepted:
             with suppress(Exception):

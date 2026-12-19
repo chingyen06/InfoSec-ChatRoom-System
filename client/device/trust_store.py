@@ -14,6 +14,7 @@ from client.application.directory import DeviceAvailability, DeviceCandidate
 from client.crypto.encryption import decrypt_message, encrypt_message
 from client.device._container import _derive
 from client.device._files import _directory, _read, _transaction, _write
+from client.device._live import _generation
 from client.device.identity import validate_scope
 from client.device.trust import Fingerprints, PeerTrust, TrustError, TrustState, peer_id
 from client.protocol.canonical import MAX_JSON_BYTES, canonical_json_bytes, strict_json_loads
@@ -46,6 +47,12 @@ def _decode(scope, plaintext):
     if _encode(records) != plaintext:
         raise TrustError("Noncanonical trust store")
     return records
+
+
+def _shares_revoked_binding(record, revoked):
+    return (record.device_id == revoked.device_id
+            or record.ed25519_public_key == revoked.ed25519_public_key
+            or record.x25519_public_key == revoked.x25519_public_key)
 
 
 class TrustStore:
@@ -81,7 +88,15 @@ class TrustStore:
 
     def _save(self, path, records, salt, key, *, create=False):
         nonce, ciphertext = encrypt_message(key, _encode(records), self._aad)
+        previous = None if create else _generation(path)
         _write(path, salt + nonce + ciphertext, create=create, limit=_LIMIT)
+        if not create:
+            # Only this process has already retired the affected peers selectively.
+            current = _generation(path)
+            with _subscriber_lock:
+                for listener in _subscribers:
+                    if listener.store._path == self._path:
+                        listener._advance(previous, current)
 
     def _initialize(self):
         salt = os.urandom(16)
@@ -107,9 +122,19 @@ class TrustStore:
                 records = _decode(self._scope, plaintext)
                 old = records.get(peer)
                 current = old if change is None else change(old)
+                if current and current.state is TrustState.TRUSTED:
+                    if any(item.state is TrustState.REVOKED and _shares_revoked_binding(current, item)
+                           for item in records.values()):
+                        raise TrustError("Revoked device or key")
                 if old != current:
                     self._invalidate(peer)
                     records[peer] = current
+                    if current.state is TrustState.REVOKED:
+                        # Retire previously approved aliases in the same encrypted write.
+                        for other, item in records.items():
+                            if item.state is TrustState.TRUSTED and _shares_revoked_binding(item, current):
+                                self._invalidate(other)
+                                records[other] = item.deny(TrustState.BLOCKED)
                     self._save(path, records, salt, key)
                 if publish is not None:
                     publish(current)
@@ -147,10 +172,23 @@ class TrustStore:
 
         return await asyncio.to_thread(self._access, peer, deny_current)
 
+    def _suspend(self, peer):
+        # Serialize with an in-flight confirmation without unlocking or changing pins.
+        try:
+            with _transaction(self._root, self._scope, trust=True):
+                self._invalidate(peer)
+        except Exception:
+            self._invalidate()
+            raise TrustError("Trust suspension failed") from None
+
+    async def suspend_peer(self, user_id, device_id):
+        """Withdraw live access on an unsigned hint. Only deny() persists a decision."""
+        await asyncio.to_thread(self._suspend, peer_id(user_id, device_id))
+
     def _confirm(self, candidate, publish):
         peer = peer_id(candidate.user_id, candidate.device_id)
         if candidate.availability is not DeviceAvailability.ACTIVE:
-            self._invalidate(peer)
+            self._suspend(peer)
             return None
 
         def observe(record):
