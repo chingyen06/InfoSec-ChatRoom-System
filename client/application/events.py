@@ -23,6 +23,8 @@ class FailureCode(StrEnum):
     CONNECTION_FAILED = "connection_failed"
     AUTHENTICATION_REQUIRED = "authentication_required"
     IDENTITY_UNAVAILABLE = "identity_unavailable"
+    DEVICE_AUTHENTICATION_FAILED = "device_authentication_failed"
+    DEVICE_AUTHENTICATION_TIMEOUT = "device_authentication_timeout"
     PROTOCOL_FAILED = "protocol_failed"
     STORAGE_FAILED = "storage_failed"
 

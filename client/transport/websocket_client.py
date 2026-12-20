@@ -60,6 +60,8 @@ class WebSocketTransport:
         self._settings, self._sink, self._connector = settings, event_sink, connector
         self._delays = delays
         self._open_timeout, self._send_timeout, self._close_timeout = open_timeout, send_timeout, close_timeout
+        self._device_setup_timeout = getattr(settings, "device_setup_timeout", None)
+        self._retiring = set()
         self._queue_size = queue_size
         self._run = None
         self._lifecycle = asyncio.Lock()
@@ -79,7 +81,10 @@ class WebSocketTransport:
     def _failed(self, run, failure):
         if self._sink is not None:
             code = {"authentication_required": FailureCode.AUTHENTICATION_REQUIRED,
-                    "device_unavailable": FailureCode.IDENTITY_UNAVAILABLE}.get(failure.kind, FailureCode.CONNECTION_FAILED)
+                    "device_unavailable": FailureCode.IDENTITY_UNAVAILABLE,
+                    "device_authentication_failed": FailureCode.DEVICE_AUTHENTICATION_FAILED,
+                    "device_authentication_timeout": FailureCode.DEVICE_AUTHENTICATION_TIMEOUT,
+                    }.get(failure.kind, FailureCode.CONNECTION_FAILED)
             self._sink.publish(OperationFailed(run.context.stamp, code))
 
     def _active(self, run):
@@ -103,6 +108,7 @@ class WebSocketTransport:
         self._url(context)  # Validate before invalidating a currently working login.
         async with self._lifecycle:
             await self._close_current()
+            await self._drain_retiring()
             run = _Run(context, asyncio.Queue(self._queue_size))
             self._run = run
             run.task = asyncio.create_task(self._pump(run))
@@ -110,9 +116,13 @@ class WebSocketTransport:
         try:
             await run.ready.wait()
         except asyncio.CancelledError:
-            async with self._lifecycle:
-                if self._run is run:
-                    await self._close_current()
+            try:
+                async with self._lifecycle:
+                    if self._run is run:
+                        await self._close_current()
+            except WebSocketFailure as error:
+                if error.kind != "close_pending":
+                    raise
             raise
         if run.stop.is_set() or self._run is not run:
             raise self._failure(run, WebSocketFailure("closed"))
@@ -139,12 +149,14 @@ class WebSocketTransport:
                 self._state(run, ConnectionState.CONNECTING)
                 failure = WebSocketFailure("network", retryable=True)
                 socket = None
+                setup_complete = False
                 try:
                     socket = await asyncio.wait_for(self._connector(
                         self._url(run.context), open_timeout=self._open_timeout, close_timeout=self._close_timeout,
-                    ), self._open_timeout)
+                    ), self._device_setup_timeout or self._open_timeout)
                     if not self._active(run):
                         break
+                    setup_complete = True
                     run.socket = socket
                     self._state(run, ConnectionState.CONNECTED)
                     run.ready.set()
@@ -159,15 +171,19 @@ class WebSocketTransport:
                         await run.queue.put(FrameReceived(run.context.stamp, raw))
                         run.available.set()
                 except WebSocketFailure as error:
-                    failure = error
+                    failure = (WebSocketFailure("device_authentication_failed")
+                               if self._device_setup_timeout is not None and not setup_complete and error.kind == "protocol"
+                               else error)
                 except TimeoutError:
-                    failure = WebSocketFailure("timeout", retryable=True)
+                    failure = (WebSocketFailure("device_authentication_timeout") if self._device_setup_timeout is not None
+                               and not setup_complete else WebSocketFailure("timeout", retryable=True))
                 except OSError:
                     failure = WebSocketFailure("network", retryable=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    failure = WebSocketFailure("protocol")
+                    failure = WebSocketFailure("device_authentication_failed" if self._device_setup_timeout is not None
+                                               and not setup_complete else "protocol")
                 finally:
                     run.socket = None
                     # Lifecycle owners retire this connection on DISCONNECTED.
@@ -267,8 +283,21 @@ class WebSocketTransport:
         self._state(run, ConnectionState.DISCONNECTED)
         if run.task is not None:
             run.task.cancel()
-            await asyncio.wait({run.task}, timeout=self._close_timeout)
+            done, pending = await asyncio.wait({run.task}, timeout=self._close_timeout)
+            if pending:
+                self._retiring.add(run.task)
+                run.task.add_done_callback(self._retiring.discard)
+                if self._device_setup_timeout is not None:
+                    raise WebSocketFailure("close_pending", context=run.context.stamp)
+
+    async def _drain_retiring(self):
+        if self._device_setup_timeout is not None and self._retiring:
+            done, pending = await asyncio.wait(tuple(self._retiring), timeout=self._close_timeout)
+            self._retiring.difference_update(done)
+            if pending:
+                raise WebSocketFailure("close_pending")
 
     async def close(self):
         async with self._lifecycle:
             await self._close_current()
+            await self._drain_retiring()

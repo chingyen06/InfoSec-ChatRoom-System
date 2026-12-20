@@ -57,9 +57,9 @@ class DeviceRepository:
             except sqlite3.Error:
                 raise MessageStorageError("Local device metadata could not be saved") from None
 
-    def clear_current(self, device_id=None, *, status="missing_keys"):
+    def clear_current(self, device_id=None, *, status="missing_keys", exact=False):
         """Preserve existing references; absence must not silently create a device."""
-        if status not in ("missing_keys", "revoked"):
+        if status not in ("missing_keys", "revoked") or type(exact) is not bool:
             raise AccountScopeError("Local unavailable device state is invalid")
         if device_id is not None:
             try:
@@ -76,8 +76,8 @@ class DeviceRepository:
                             status=CASE WHEN status='revoked' THEN status
                                 WHEN ?='revoked' AND device_id=? THEN 'revoked' ELSE 'missing_keys' END,
                             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                            WHERE server_url=? AND account_id=? AND (is_current=1 OR device_id=?)""",
-                        (status, device_id, self.scope.server_url, self.scope.account_id, device_id),
+                            WHERE server_url=? AND account_id=? AND (device_id=? OR (is_current=1 AND ?=0))""",
+                        (status, device_id, self.scope.server_url, self.scope.account_id, device_id, exact),
                     )
             except sqlite3.Error:
                 raise MessageStorageError("Local device state could not be updated") from None

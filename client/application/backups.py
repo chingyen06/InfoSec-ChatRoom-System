@@ -152,6 +152,10 @@ class _BackupInput:
 
 
 class BackupService:
+    @property
+    def configured(self):
+        return self._security is not None
+
     def __init__(self, auth, database, data_dir, *, security_provider=None):
         self._auth, self._database, self._data_dir = auth, database, data_dir
         self._security = security_provider

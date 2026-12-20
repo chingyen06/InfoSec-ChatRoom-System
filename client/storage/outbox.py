@@ -23,6 +23,7 @@ from client.integrations.echo_frames import route_echo
 from client.storage.database import LocalDatabase
 from client.storage.migrations import LocalDatabaseError
 from client.storage.messages import MessageConflictError, MessageRepository
+from client.storage.revocations import check_delivery
 
 
 class OutboxStorageError(LocalDatabaseError):
@@ -88,6 +89,7 @@ def _id(value):
 class OutboxRepository:
     database: LocalDatabase
     scope: AccountScope
+    stop_root: object = None
 
     def list_items(self, sender_device_id, *, limit=100):
         sender = _id(sender_device_id)
@@ -148,6 +150,7 @@ class OutboxRepository:
             try:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
+                    check_delivery(connection, self.scope, sender, metadata.peer_id, metadata.recipient_device_id, stop_root=self.stop_root)
                     previous = connection.execute("SELECT * FROM outbox WHERE server_url=? AND account_id=? AND local_id=?",
                                                   (self.scope.server_url, self.scope.account_id, local_id)).fetchone()
                     if previous is not None:
@@ -181,7 +184,7 @@ class OutboxRepository:
             except sqlite3.Error:
                 raise OutboxStorageError() from None
 
-    def claim(self, local_id, sender_device_id):
+    def claim(self, local_id, sender_device_id, *, replay=False):
         """Durably record an attempt BEFORE a socket write; None means blocked."""
         local_id, sender = _id(local_id), _id(sender_device_id)
         with closing(self.database.connect()) as connection:
@@ -191,6 +194,7 @@ class OutboxRepository:
                     row = self._select(connection, local_id, sender)
                     if row is None or row["state"] not in ("pending", "unknown"):
                         return None
+                    check_delivery(connection, self.scope, sender, row["peer_id"], row["recipient_device_id"], replay=replay, stop_root=self.stop_root)
                     # Gate the entire device connection, not merely this peer.
                     blocked = connection.execute(
                         "SELECT 1 FROM outbox WHERE server_url=? AND account_id=? AND sender_device_id=? "

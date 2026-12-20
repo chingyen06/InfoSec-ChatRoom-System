@@ -33,6 +33,7 @@ class DeviceInitStatus(StrEnum):
     PROVIDER_FAILED = "provider_failed"
     STORAGE_FAILED = "storage_failed"
     READY = "ready"
+    DEVICE_UNAVAILABLE = "device_unavailable"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -43,11 +44,12 @@ class DeviceInitialization:
 
 
 class DeviceInitializationService:
-    def __init__(self, auth: AuthService, database: LocalDatabase, provider: DeviceProvisioningProvider | None = None):
+    def __init__(self, auth: AuthService, database: LocalDatabase, provider: DeviceProvisioningProvider | None = None, *, remote_status_is_hint=False):
         self._auth, self._database, self._provider = auth, database, provider
         self._directory = DirectoryService(auth, database)
         self._lock = asyncio.Lock()
         self._last = None
+        self._remote_status_is_hint = remote_status_is_hint
 
     @property
     def current_result(self):
@@ -77,6 +79,8 @@ class DeviceInitializationService:
 
     async def _finish(self, origin, status, device_id=None, name=None):
         self._check(origin)
+        if status == DeviceInitStatus.REVOKED and self._remote_status_is_hint:
+            status = DeviceInitStatus.DEVICE_UNAVAILABLE
         if status != DeviceInitStatus.READY:
             try:
                 await self._storage(origin, lambda: DeviceRepository(self._database, origin.scope).clear_current(
@@ -127,7 +131,7 @@ class DeviceInitializationService:
                     local_status = await self._storage(origin, lambda: DeviceRepository(self._database, origin.scope).get_status(identity.device_id))
                 except LocalDatabaseError:
                     return await self._finish(origin, DeviceInitStatus.STORAGE_FAILED, identity.device_id)
-                if local_status == "revoked":
+                if local_status == "revoked" and not self._remote_status_is_hint:
                     return await self._finish(origin, DeviceInitStatus.REVOKED, identity.device_id)
             devices = await self._read(origin)
             if identity is not None:

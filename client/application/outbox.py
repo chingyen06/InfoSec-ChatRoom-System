@@ -23,6 +23,7 @@ from client.application.echo_events import EchoOutcome
 from client.application.events import FrameReceived
 from client.application.handshakes import HandshakeError
 from client.application.storage_work import StorageWork
+from client.application.revocation_policy import RevocationBlocked
 from client.integrations.messaging import MessagingBridgeError
 from client.integrations.outbox_frames import inspect_prepared
 from client.storage.migrations import LocalDatabaseError
@@ -54,7 +55,7 @@ class SendResult:
 
 class OutboxService:
     def __init__(self, context: ContextStamp, repository: OutboxRepository, messenger, *, is_current,
-                 confirmation_timeout=15, max_unsaved=64, event_sink=None):
+                 confirmation_timeout=15, max_unsaved=64, event_sink=None, delivery_guard=None):
         if (type(context) is not ContextStamp or context.device_id is None or context.scope != repository.scope
                 or not callable(is_current) or type(confirmation_timeout) not in (int, float)
                 or not math.isfinite(confirmation_timeout) or not 0 < confirmation_timeout <= 300
@@ -68,6 +69,7 @@ class OutboxService:
         self._closed = False
         self._storage_work = StorageWork()
         self._echo_sink = event_sink
+        self._delivery_guard = delivery_guard
         if callable(getattr(messenger, "set_message_router", None)):
             messenger.set_message_router(self.route_frame)
 
@@ -194,17 +196,19 @@ class OutboxService:
         ))
 
     async def _attempt(self, row, *, replay):
+        self._check_delivery(row, replay)
         if row.state == OutboxState.SENDING:
             return self._result(row.local_id, SendStatus.AWAITING_CONFIRMATION, row)
         if row.state not in (OutboxState.PENDING, OutboxState.UNKNOWN):
             return self._result(row.local_id, SendStatus.TERMINAL, row)
         try:
-            claimed = await self._storage(lambda: self._repository.claim(row.local_id, self.context.device_id))
+            claimed = await self._storage(lambda: self._repository.claim(row.local_id, self.context.device_id, replay=replay))
         except LocalDatabaseError:
             return self._result(row.local_id, SendStatus.STATE_SAVE_FAILED, row)
         if claimed is None:
             return self._result(row.local_id, SendStatus.QUEUE_BLOCKED, row)
         row = claimed
+        self._check_delivery(row, replay)
         self._cancel_timer(row.local_id)
         timer = asyncio.create_task(self._confirmation_expired(row))
         timer.add_done_callback(self._consume)
@@ -231,6 +235,12 @@ class OutboxService:
                 return self._result(row.local_id, SendStatus.STATE_SAVE_FAILED, row)
             return self._result(row.local_id, SendStatus.RESULT_UNKNOWN, updated or row)
         return self._result(row.local_id, SendStatus.AWAITING_CONFIRMATION, row)
+
+    def _check_delivery(self, row, replay):
+        self._check()
+        if self._delivery_guard is not None and not self._delivery_guard(
+                self.context, row.peer_id, row.recipient_device_id, replay=replay):
+            raise RevocationBlocked()
 
     async def inspect(self, local_id):
         self._check()

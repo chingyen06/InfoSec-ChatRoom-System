@@ -18,6 +18,9 @@ LIFECYCLE_LABELS = {
     LifecycleStatus.CONNECTION_LOST: "連線已中斷，請重新連線與協商。",
     LifecycleStatus.CLOSE_FAILED: "舊連線尚未完成清理，暫時不能重新啟動。",
     LifecycleStatus.FAILED: "連線無法啟動，請確認身分與伺服器狀態。",
+    LifecycleStatus.DEVICE_AUTHENTICATION_FAILED: "裝置認證失敗，未開放聊天；請確認身分與伺服器設定。",
+    LifecycleStatus.DEVICE_AUTHENTICATION_TIMEOUT: "裝置認證逾時，連線已停止；請重新確認後再連線。",
+    LifecycleStatus.DEVICE_UNAVAILABLE: "裝置回報不可用；已停止連線，請重新查核，尚未確認本機永久撤銷。",
 }
 HANDSHAKE_LABELS = {
     HandshakeFailure.UNTRUSTED: "裝置信任尚未確認，已停止協商。",
@@ -44,6 +47,9 @@ OUTBOX_LABELS = {"pending": "待送出", "sending": "等待伺服器確認", "un
 class UiChatReply:
     epoch: int
     value: object
+    notice: object = None
+    context: object = None
+    runtime_id: str | None = None
 
 
 class ChatState:

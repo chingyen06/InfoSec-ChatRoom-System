@@ -11,7 +11,13 @@ from client.application.context import ApplicationContractError
 from client.application.directory import DirectoryProtocolError
 from client.application.handshakes import HandshakeError
 from client.application.recent_history import RecentHistoryProtocolError
+from client.application.trust import TrustActionError
+from client.application.revocations import RevocationError
+from client.application.revocation_policy import RevocationBlocked
+from client.application.safety import SafetyBlocked
+from client.storage.revocations import DeliveryBlocked
 from client.config import ConfigurationError
+from client.integrations.device_runtime import DeviceCleanupError, DeviceEndpointError
 from client.storage.migrations import LocalDatabaseError
 from client.storage.queries import QueryValidationError
 from client.transport.http_client import HttpRequestError, HttpResponseError, HttpTransportError
@@ -25,6 +31,22 @@ class Notice:
 
 def error_notice(error: Exception) -> Notice:
     """Map errors to fixed display text; never echo credentials or remote input."""
+    if isinstance(error, SafetyBlocked):
+        from client.ui.safety_state import LABELS
+        return Notice(LABELS[error.state])
+    if isinstance(error, (RevocationBlocked, DeliveryBlocked)):
+        return Notice("本機安全決定已禁止此裝置或舊封包通訊；不會自動重送或恢復。")
+    if isinstance(error, RevocationError):
+        return Notice("撤銷尚未完成；請確認原裝置、解鎖與本機紀錄後重試，不會自動恢復通訊。")
+    if isinstance(error, TrustActionError):
+        return Notice({"stale": "裝置或信任狀態已改變，請重新查詢並核對兩個指紋。",
+                       "evidence": "未完成獨立雙指紋核對，或核對值不符；尚未核准。",
+                       "unavailable": "信任資料或本機身分無法使用；請解鎖並重新檢查，不會重建舊決定。"}.get(error.kind,
+                       "信任操作未完成，請重新檢查。"))
+    if isinstance(error, DeviceCleanupError):
+        return Notice("舊安全資源尚未完成清理，請先停止連線或關閉程式。")
+    if isinstance(error, DeviceEndpointError):
+        return Notice("此伺服器尚未設定裝置認證，請使用對應的伺服器設定重新啟動。")
     if isinstance(error, AuthenticationRequired):
         return Notice("登入已失效，請重新登入。", True)
     if isinstance(error, HttpResponseError):
@@ -76,6 +98,7 @@ class AsyncWorker:
         self._closed = False
         self._ready = threading.Event()
         self._startup_error = False
+        self._shutdown_error = False
         self._thread = threading.Thread(target=self._run, name="client-ui-worker", daemon=True)
         self._thread.start()
         if not self._ready.wait(5) or self._startup_error:
@@ -180,7 +203,13 @@ class AsyncWorker:
 
         async def shutdown():
             try:
-                await self._application.logout()
+                close = getattr(self._application, "close", None)
+                if callable(close):
+                    await close()
+                else:
+                    await self._application.logout()
+            except BaseException:
+                self._shutdown_error = True
             finally:
                 self._loop.call_soon(self._loop.stop)
 
@@ -189,4 +218,4 @@ class AsyncWorker:
     def join(self, timeout=15):
         """Only use after destroying the window; never wait on the UI event loop."""
         self._thread.join(timeout)
-        return not self._thread.is_alive()
+        return not self._thread.is_alive() and not self._shutdown_error

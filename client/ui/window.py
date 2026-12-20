@@ -8,9 +8,13 @@ from tkinter import ttk
 from client.application.auth import AuthenticatedResult
 from client.application.browser import SessionView
 from client.application.device_initialization import DeviceInitStatus
+from client.application.device_keys import DeviceKeyStatus
 from client.application.directory import DeviceAvailability, PeerStatus
 from client.ui.chat_window import ChatWindowMixin
 from client.ui.recovery_window import RecoveryDialog
+from client.ui.device_keys_window import DeviceKeysDialog, LABELS as DEVICE_KEY_LABELS
+from client.ui.trust_window import TrustDialog, STATE_LABELS
+from client.ui.revocation_window import RevocationDialog
 
 
 class BrowserWindow(ChatWindowMixin):
@@ -25,6 +29,11 @@ class BrowserWindow(ChatWindowMixin):
         self._closed = False
         self._demo = demo
         self._recovery_dialog = None
+        self._device_keys_dialog = None
+        self._trust_dialog = None
+        self._revocation_dialog = None
+        self._own_candidates = ()
+        self._peer_trust_states = {}
         self._init_chat()
         root.title("InfoSec Chat")
         root.geometry("1100x780")
@@ -143,12 +152,17 @@ class BrowserWindow(ChatWindowMixin):
         own_tab = ttk.Frame(tabs)
         device_actions = ttk.Frame(own_tab)
         device_actions.pack(fill="x", pady=3)
-        ttk.Button(device_actions, text="更新我的裝置", command=self.refresh_devices).pack(side="left")
-        self.initialize_button = ttk.Button(device_actions, text="初始化本機裝置", command=self.initialize_device)
+        ttk.Button(device_actions, text="更新裝置", command=self.refresh_devices).pack(side="left")
+        self.initialize_button = ttk.Button(device_actions, text="初始化裝置", command=self.initialize_device)
         self.initialize_button.pack(side="left", padx=8)
+        self.device_keys_button = ttk.Button(device_actions, text="裝置金鑰…", command=self.open_device_keys)
+        self.device_keys_button.pack(side="left")
+        self.own_trust_button = ttk.Button(device_actions, text="指紋／信任…", command=self.open_own_trust)
+        self.own_trust_button.pack(side="left", padx=6)
         self.device_status = tk.StringVar(value="本機裝置尚未初始化。")
         ttk.Label(device_actions, textvariable=self.device_status, style="Warning.TLabel", wraplength=300).pack(side="left", padx=6)
-        frame, self.own_devices = self._tree(own_tab, ("裝置", "狀態", "公鑰信任"), (210, 140, 170))
+        self.device_key_status = self.device_status
+        frame, self.own_devices = self._tree(own_tab, ("裝置", "狀態", "公鑰信任", "裝置 ID", "本機"), (110, 70, 90, 200, 80))
         self.own_devices.configure(height=1)
         self.own_devices.tag_configure("revoked", foreground="#a13b3b")
         frame.pack(fill="both", expand=True)
@@ -182,6 +196,11 @@ class BrowserWindow(ChatWindowMixin):
         self._peer_trace = self.peer_username.trace_add("write", self._peer_edited)
 
     def _peer_edited(self, *args):
+        self._close_trust()
+        self._close_revocation()
+        self._clear_selection()
+        self._selection_binding = None
+        self._peer_trust_states.clear()
         self.peer_result = None
         self.open_button.configure(state="disabled")
         self.peer_devices.delete(*self.peer_devices.get_children())
@@ -203,6 +222,13 @@ class BrowserWindow(ChatWindowMixin):
         self.identity.set("離線展示" if self._demo else "尚未登入")
 
     def _clear_workspace(self):
+        self._close_revocation()
+        self._close_trust()
+        self._own_candidates = ()
+        self._peer_trust_states.clear()
+        self._safety = None
+        self._selection_binding = None
+        self._close_device_keys()
         self._close_recovery()
         self.session = self.peer_result = self.selected_peer = self.next_cursor = None
         self.history_rows.clear()
@@ -253,11 +279,15 @@ class BrowserWindow(ChatWindowMixin):
 
     def initialize_device(self):
         if self.session is not None:
+            self._close_revocation()
+            self._close_trust()
+            self._close_device_keys(retain_unlock=True)
             self._close_recovery()
             self._clear_chat()
+            self._invalidate_safety()
             # Initialization immediately retires the old binding, including on
             # network failure. Keep accepting later replies for that login.
-            self.session = SessionView(replace(self.session.context, device_id=None), self.session.username)
+            self.session = replace(self.session, context=replace(self.session.context, device_id=None))
             self.peer_result = None
             self.open_button.configure(state="disabled")
             self.initialize_button.configure(state="disabled")
@@ -270,6 +300,7 @@ class BrowserWindow(ChatWindowMixin):
         username = self.peer_username.get()
         self._search_username = username
         self.peer_result = None
+        self._peer_trust_states.clear()
         self.open_button.configure(state="disabled")
         self.peer_devices.delete(*self.peer_devices.get_children())
         self.peer_status.set("查詢中…")
@@ -285,6 +316,8 @@ class BrowserWindow(ChatWindowMixin):
     def select_conversation(self, event=None):
         selected = self.conversation_tree.selection()
         if selected:
+            if self.selected_peer != selected[0]:
+                self._clear_selection()
             self.selected_peer = selected[0]
             self.refresh_history()
             self._chat_controls()
@@ -328,9 +361,80 @@ class BrowserWindow(ChatWindowMixin):
         tree.delete(*tree.get_children())
         labels = {DeviceAvailability.ACTIVE: "有效", DeviceAvailability.REVOKED: "已撤銷", DeviceAvailability.UNKNOWN: "有效狀態未知"}
         for device in devices:
-            tree.insert("", "end", iid=device.device_id, values=(device.name, labels[device.availability], "待驗證"), tags=(device.availability.value,))
+            values = (device.name, labels[device.availability], "待驗證")
+            if tree is self.own_devices:
+                values += (device.device_id, "目前本機" if self.session and self.session.context.device_id == device.device_id else "—")
+            tree.insert("", "end", iid=device.device_id, values=values, tags=(device.availability.value,))
+
+    def refresh_trust_states(self):
+        if self.session is None or not self.session.trust_required:
+            return
+        origin = self.session.context
+        if self.peer_result is not None:
+            devices = self.peer_result.value.devices
+            self.worker.submit("trust_states_peer", lambda app: app.device_trust_states(devices, origin=origin))
+        own = self._own_candidates
+        if own:
+            self.worker.submit("trust_states_own", lambda app: app.device_trust_states(own, origin=origin))
+
+    def _trust_reply(self, reply):
+        if reply.channel == "trust_operation":
+            if self._trust_dialog:
+                self._trust_dialog.reply(reply)
+            return True
+        if reply.channel == "trust_cancel":
+            return True
+        if reply.channel not in ("trust_states_peer", "trust_states_own"):
+            return False
+        if self.session is None:
+            return True
+        if reply.notice:
+            if reply.notice.login_required:
+                self.logout()
+            else:
+                self.status.set(reply.notice.text)
+                self._peer_trust_states.clear()
+                self._clear_chat()
+            return True
+        result = reply.value
+        if not isinstance(result, AuthenticatedResult) or result.context != self.session.context:
+            return True
+        peer = reply.channel == "trust_states_peer"
+        candidates = self.peer_result.value.devices if peer and self.peer_result else (() if peer else self._own_candidates)
+        if tuple(row.candidate for row in result.value.rows) != candidates:
+            return True
+        if result.value.runtime_id != self.chat.runtime_id:
+            return True
+        tree = self.peer_devices if peer else self.own_devices
+        if result.value.stopped:
+            self._clear_chat()
+        for row in result.value.rows:
+            if tree.exists(row.candidate.device_id):
+                tree.set(row.candidate.device_id, "公鑰信任", STATE_LABELS[row.state])
+                if peer:
+                    self._peer_trust_states[row.candidate.device_id] = row.state
+        self._chat_controls()
+        return True
 
     def _reply(self, reply):
+        if reply.channel == "revocation_operation":
+            if self._revocation_dialog is not None:
+                self._revocation_dialog.reply(reply)
+            return
+        if self._trust_reply(reply):
+            return
+        if reply.channel.startswith("device_keys_"):
+            if self._device_keys_dialog is not None and reply.channel == "device_keys_operation":
+                self._device_keys_dialog.reply(reply)
+            elif reply.channel == "device_keys_cancel" and isinstance(reply.value, AuthenticatedResult):
+                result = reply.value
+                if (self.session is not None and (self.session.context.scope, self.session.context.login_id) ==
+                        (result.context.scope, result.context.login_id) and result.value.status is not DeviceKeyStatus.NOT_CONFIGURED):
+                    self.session = replace(self.session, context=result.context)
+                    self._clear_chat()
+                    self.device_key_status.set(DEVICE_KEY_LABELS[result.value.status])
+                    self.refresh_devices()
+            return
         if reply.channel.startswith("recovery_"):
             if self._recovery_dialog is not None:
                 self._recovery_dialog.reply(reply)
@@ -359,7 +463,7 @@ class BrowserWindow(ChatWindowMixin):
             if (self.session is None or value.context.scope != self.session.context.scope
                     or value.context.login_id != self.session.context.login_id):
                 return
-            self.session = SessionView(value.context, self.session.username)
+            self.session = replace(self.session, context=value.context)
         if isinstance(value, AuthenticatedResult) and (self.session is None or value.context != self.session.context):
             return
         if reply.channel == "login":
@@ -393,6 +497,8 @@ class BrowserWindow(ChatWindowMixin):
             messages = {PeerStatus.USER_NOT_FOUND: "找不到此帳號。", PeerStatus.NO_ACTIVE_DEVICES: "對方沒有有效裝置，仍可開啟本地歷史。", PeerStatus.CANDIDATES_AVAILABLE: "已找到有效裝置；公鑰仍待驗證。"}
             self.peer_status.set((peer.user.username + "：" if peer.user else "") + messages[peer.status])
             self._fill_devices(self.peer_devices, peer.devices)
+            self._peer_trust_states.clear()
+            self.refresh_trust_states()
             self.open_button.configure(state="disabled" if peer.user is None else "normal")
             self.status.set("查詢完成")
             self._chat_controls()
@@ -403,7 +509,9 @@ class BrowserWindow(ChatWindowMixin):
             self.status.set("已加入本地會話")
             self._chat_controls()
         elif reply.channel == "devices":
+            self._own_candidates = value.value
             self._fill_devices(self.own_devices, value.value)
+            self.refresh_trust_states()
             self.status.set("裝置查詢完成" if value.value else "目前沒有已註冊的裝置。")
         elif reply.channel == "device_init":
             messages = {
@@ -418,11 +526,13 @@ class BrowserWindow(ChatWindowMixin):
                 DeviceInitStatus.PROVIDER_FAILED: "安全身分提供者無法完成操作，裝置未就緒。",
                 DeviceInitStatus.STORAGE_FAILED: "無法保存本機裝置狀態，裝置未就緒。",
                 DeviceInitStatus.READY: "本機裝置已核對；安全會話尚未建立。",
+                DeviceInitStatus.DEVICE_UNAVAILABLE: "伺服器回報原裝置不可用；請查核，不代表本機金鑰已永久撤銷。",
             }
             self.initialize_button.configure(state="normal")
             self.device_status.set(messages[value.value.status])
             self.status.set(messages[value.value.status])
             self.refresh_conversations()
+            self.refresh_devices()
         elif reply.channel == "history" and value.value.peer_id == self.selected_peer:
             for row in value.value.rows:
                 if not self.history_tree.exists(row.message_id):
@@ -440,14 +550,26 @@ class BrowserWindow(ChatWindowMixin):
             return
         for reply in self.worker.drain():
             self._reply(reply)
+        if self._revocation_dialog is not None and (self.session is None or
+                (self._revocation_dialog.context.scope, self._revocation_dialog.context.login_id) !=
+                (self.session.context.scope, self.session.context.login_id)):
+            self._close_revocation()
+        if self._trust_dialog is not None and (self.session is None or self._trust_dialog.context != self.session.context):
+            self._close_trust()
         if self._recovery_dialog is not None and (self.session is None or self._recovery_dialog.context != self.session.context):
             self._close_recovery()
+        if self._device_keys_dialog is not None and (self.session is None or self._device_keys_dialog.context != self.session.context):
+            self._close_device_keys()
         self._chat_tick()
+        self._chat_controls()
         self._poll_id = self.root.after(40, self._poll)
 
     def close(self):
         if not self._closed:
             self._closed = True
+            self._close_revocation()
+            self._close_trust()
+            self._close_device_keys()
             self._close_recovery()
             self._clear_chat()
             self.password.set("")
@@ -465,6 +587,64 @@ class BrowserWindow(ChatWindowMixin):
         else:
             self._recovery_dialog.window.lift()
 
+    def open_device_keys(self):
+        if self.session is None:
+            return
+        self._close_trust()
+        self._close_revocation()
+        if self._device_keys_dialog is None:
+            self._device_keys_dialog = DeviceKeysDialog(self)
+        else:
+            self._device_keys_dialog.window.lift()
+
+    def _close_device_keys(self, *, retain_unlock=False):
+        if self._device_keys_dialog is not None:
+            self._device_keys_dialog.close(retain_unlock=retain_unlock)
+
     def _close_recovery(self):
         if self._recovery_dialog is not None:
             self._recovery_dialog.close()
+
+    def open_peer_trust(self):
+        self._peer_selected()
+        target = self._chat_target()
+        if target:
+            self._open_trust((target[0].username, target[1].device_id))
+
+    def open_own_trust(self):
+        if self.session is None:
+            return
+        selected = self.own_devices.selection()
+        target = ((self.session.username, selected[0]) if selected and selected[0] != self.session.context.device_id else None)
+        self._open_trust(target)
+
+    def _open_trust(self, target):
+        self._peer_selected()
+        self._close_revocation()
+        self._close_device_keys(retain_unlock=True)
+        self._close_trust()
+        self._trust_dialog = TrustDialog(self, target)
+
+    def _close_trust(self):
+        if self._trust_dialog is not None:
+            self._trust_dialog.close()
+
+    def open_local_revocation(self):
+        if self.session is not None and self.session.trust_required:
+            self._open_revocation()
+
+    def open_peer_revocation(self, target):
+        if self.session is not None and self.session.trust_required and target is not None:
+            self._open_revocation(target)
+
+    def _open_revocation(self, target=None):
+        self._peer_selected()
+        self._close_device_keys(retain_unlock=True)
+        self._close_trust()
+        self._close_revocation()
+        self._clear_chat()
+        self._revocation_dialog = RevocationDialog(self, target)
+
+    def _close_revocation(self):
+        if self._revocation_dialog is not None:
+            self._revocation_dialog.close()

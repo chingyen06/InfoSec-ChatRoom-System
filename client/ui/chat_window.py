@@ -4,8 +4,11 @@ import time
 import uuid
 import tkinter as tk
 from tkinter import ttk
+from dataclasses import replace
 
-from client.application.auth import AuthenticatedResult
+from client.application.auth import AuthenticatedResult, StaleOperationError
+from client.application.safety import SafetyState
+from client.ui.safety_state import LABELS as SAFETY_LABELS
 from client.application.browser import SessionView
 from client.application.echo_events import EchoOutcome
 from client.application.handshake_events import HandshakeIssue
@@ -31,26 +34,32 @@ class ChatWindowMixin:
         self._send_overrides = {}
         self._confirmed = {}
         self._disabled_sessions = set()
+        self._safety = None
+        self._selection_binding = None
 
     def _build_chat_bar(self, parent):
         bar = ttk.Frame(parent)
         bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         bar.columnconfigure(0, weight=1)
         self.connection_status = tk.StringVar(value="尚未啟動連線；請先初始化本機裝置。")
-        ttk.Label(bar, textvariable=self.connection_status, style="Warning.TLabel", wraplength=620).grid(row=0, column=0, sticky="w")
+        ttk.Label(bar, textvariable=self.connection_status, style="Warning.TLabel", wraplength=460).grid(row=0, column=0, sticky="w")
         self.connect_button = ttk.Button(bar, text="啟動連線", command=self.connect_chat)
         self.connect_button.grid(row=0, column=1, padx=5)
         self.stop_button = ttk.Button(bar, text="停止連線", command=self.stop_chat, state="disabled")
         self.stop_button.grid(row=0, column=2)
+        self.safety_refresh_button = ttk.Button(bar, text="重新查核", command=self.refresh_safety, state="disabled")
+        self.safety_refresh_button.grid(row=0, column=3, padx=5)
 
     def _build_peer_chat(self, parent):
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=1)
         self.handshake_button = ttk.Button(bar, text="協商安全會話", command=self.handshake_chat, state="disabled")
         self.handshake_button.pack(side="left")
+        self.peer_trust_button = ttk.Button(bar, text="指紋／信任…", command=self.open_peer_trust)
+        self.peer_trust_button.pack(side="left", padx=6)
         self.session_status = tk.StringVar(value="請查找帳號並選擇裝置。")
         ttk.Label(bar, textvariable=self.session_status, style="Muted.TLabel", wraplength=410).pack(side="left", padx=8)
-        self.peer_devices.bind("<<TreeviewSelect>>", lambda event: self._chat_controls())
+        self.peer_devices.bind("<<TreeviewSelect>>", self._peer_selected)
 
     def _build_chat_tabs(self, history):
         self.message_tabs = ttk.Notebook(history)
@@ -155,9 +164,48 @@ class ChatWindowMixin:
 
     def _submit_chat(self, channel, operation):
         epoch = self._chat_epoch
+        context = self.session.context if self.session else None
+        runtime = self.chat.runtime_id
         async def invoke(app):
-            return UiChatReply(epoch, await operation(app))
+            try:
+                if context is not None:
+                    app.check_ui_action(context, runtime, updates=channel == "chat_updates",
+                        strict_runtime=channel not in ("chat_updates", "chat_connect", "chat_safety"))
+                return UiChatReply(epoch, await operation(app), context=context, runtime_id=runtime)
+            except StaleOperationError:
+                raise
+            except Exception as error:
+                from client.ui.worker import error_notice
+                return UiChatReply(epoch, None, error_notice(error), context, runtime)
         self.worker.submit(channel, invoke, report_discard=channel == "chat_updates")
+
+    def _peer_selected(self, event=None):
+        target = self._chat_target()
+        binding = (target[0].id, target[1].device_id) if target else None
+        if binding != self._selection_binding:
+            self._selection_binding = binding
+            self._close_trust()
+            self._close_revocation()
+            self._clear_selection()
+        self._chat_controls()
+
+    def _clear_selection(self):
+        connected = self._chat_connected
+        self._clear_chat(runtime_id=self.chat.runtime_id)
+        self._chat_connected = connected
+        self._chat_controls()
+
+    def refresh_safety(self):
+        if self.session is None or not self.session.trust_required or "security" in self._chat_busy:
+            return
+        origin = self.session.context
+        self._chat_busy.add("security")
+        self._chat_controls()
+        self._submit_chat("chat_safety", lambda app: app.client_safety(origin=origin, probe=True))
+
+    def _invalidate_safety(self):
+        self._safety = None
+        self._chat_controls()
 
     def _chat_tick(self):
         if self.session is not None and not self._chat_poll_pending and time.monotonic() >= self._chat_next_poll:
@@ -177,14 +225,28 @@ class ChatWindowMixin:
 
     def _chat_controls(self):
         target = self._chat_target()
+        trusted = (target is not None and (not self.session.trust_required or
+                   self._peer_trust_states.get(target[1].device_id) == "trusted"))
         active = self.chat.active_session(target[0].id, target[1].device_id) if target else None
         if active and active.session_id in self._disabled_sessions:
             active = None
         logged = self.session is not None
-        self.connect_button.configure(state="normal" if logged and "connect" not in self._chat_busy and not self._chat_connected else "disabled")
-        self.stop_button.configure(state="normal" if logged and (self._chat_connected or self.chat.runtime_id is not None) else "disabled")
-        self.handshake_button.configure(state="normal" if self._chat_connected and target and "handshake" not in self._chat_busy else "disabled")
-        ready = self._chat_connected and active is not None and self.selected_peer == target[0].id
+        formal = logged and self.session.trust_required
+        safety = self._safety if formal else None
+        usable = not formal or safety is not None and safety.state is SafetyState.CONNECTED
+        self.connect_button.configure(state="normal" if logged and "connect" not in self._chat_busy and not self._chat_connected
+            and (not formal or safety is not None and safety.can_connect) else "disabled")
+        stopping = safety.can_stop if safety else self._chat_connected or self.chat.runtime_id is not None
+        self.stop_button.configure(state="normal" if logged and stopping else "disabled")
+        self.stop_button.configure(text="重試清理" if safety and safety.state is SafetyState.CLOSE_FAILED else "停止連線")
+        self.safety_refresh_button.configure(state="normal" if formal and "security" not in self._chat_busy else "disabled")
+        if formal:
+            self.initialize_button.configure(state="normal" if safety and safety.can_initialize else "disabled")
+            self.backup_button.configure(state="normal" if safety and safety.can_backup else "disabled",
+                                         text="備份／恢復" if safety and safety.can_backup else "備份／恢復（未就緒）")
+        self.peer_trust_button.configure(state="normal" if target else "disabled")
+        self.handshake_button.configure(state="normal" if usable and self._chat_connected and trusted and "handshake" not in self._chat_busy else "disabled")
+        ready = usable and self._chat_connected and trusted and active is not None and self.selected_peer == target[0].id
         text = self.message_input.get("1.0", "end-1c")
         self.send_button.configure(state="normal" if ready and text.strip() and "send" not in self._chat_busy else "disabled")
         self.session_status.set("安全會話就緒；傳輸提示不代表已讀。" if ready else
@@ -196,14 +258,15 @@ class ChatWindowMixin:
                      or (pending is not None and self._send_overrides.get(selected[0]) == SendStatus.LOCAL_SAVE_FAILED))
         peer_ready = self.chat.active_session(item.peer_id, item.recipient_device_id) if item else (
             self.chat.active_session(pending[0], pending[1]) if pending else None)
-        self.retry_send_button.configure(state="normal" if self._chat_connected and retryable and peer_ready and "send" not in self._chat_busy else "disabled")
+        self.retry_send_button.configure(state="normal" if usable and self._chat_connected and retryable and peer_ready and "send" not in self._chat_busy else "disabled")
         selected = self.receive_tree.selection() if self.message_tabs.select() == str(self.receive_tab) else self.history_tree.selection()
         status = self.chat.receive_status.get(selected[0]) if selected else None
-        self.retry_receive_button.configure(state="normal" if self._chat_connected and status in (
+        self.retry_receive_button.configure(state="normal" if usable and self._chat_connected and status in (
             ReceiveStatus.PENDING_SAVE_FAILED, ReceiveStatus.STATE_SAVE_FAILED) and "receive" not in self._chat_busy else "disabled")
 
     def connect_chat(self):
-        if self.session is None or self._chat_connected or "connect" in self._chat_busy:
+        self._chat_controls()
+        if self.session is None or self._chat_connected or "connect" in self._chat_busy or self.connect_button.instate(("disabled",)):
             return
         self._clear_chat()
         self._chat_busy.add("connect")
@@ -212,12 +275,14 @@ class ChatWindowMixin:
         self._submit_chat("chat_connect", lambda app: app.chat_connect())
 
     def stop_chat(self):
-        self._clear_chat()
+        self._clear_chat(runtime_id=self.chat.runtime_id)
         self._submit_chat("chat_stop", lambda app: app.chat_stop())
 
     def handshake_chat(self):
+        self._peer_selected()
+        self._chat_controls()
         target = self._chat_target()
-        if not self._chat_connected or not target:
+        if not self._chat_connected or not target or self.handshake_button.instate(("disabled",)):
             return
         user, device = target
         self._chat_busy.add("handshake")
@@ -352,6 +417,9 @@ class ChatWindowMixin:
 
     def _chat_update(self, update):
         view, batch = update.view, update.batch
+        safety = getattr(update, "safety", None)
+        if safety is not None and self._safety is not None and safety.revision < self._safety.revision:
+            return
         if batch.runtime_id != view.runtime_id or (batch.context is not None and batch.context != self.session.context):
             return
         if self.chat.runtime_id != view.runtime_id:
@@ -360,8 +428,13 @@ class ChatWindowMixin:
             self._chat_busy.add("connect")
         elif view.status == LifecycleStatus.CONNECTED:
             self._chat_busy.discard("connect")
-        self._chat_connected = view.status == LifecycleStatus.CONNECTED
-        self.connection_status.set(LIFECYCLE_LABELS[view.status])
+        self._safety = getattr(update, "safety", None)
+        self._chat_connected = view.status == LifecycleStatus.CONNECTED and (not self.session.trust_required or
+            self._safety is not None and self._safety.state is SafetyState.CONNECTED)
+        self.connection_status.set(SAFETY_LABELS[self._safety.state] if self._safety is not None and
+            self._safety.state not in (SafetyState.READY, SafetyState.STARTING, SafetyState.CONNECTED) else LIFECYCLE_LABELS[view.status])
+        if self._safety is not None:
+            self.device_status.set(SAFETY_LABELS[self._safety.state])
         refresh = False
         for event in batch.events:
             if event.context != self.session.context:
@@ -386,6 +459,8 @@ class ChatWindowMixin:
         if reply.channel == "chat_updates":
             self._chat_poll_pending = False
         if reply.discarded:
+            if reply.channel == "chat_safety":
+                self._chat_busy.discard("security")
             return True
         if reply.notice:
             self._chat_busy.discard({"chat_connect": "connect", "chat_handshake": "handshake", "chat_send": "send",
@@ -395,6 +470,26 @@ class ChatWindowMixin:
         tagged = reply.value
         if type(tagged) is not UiChatReply or tagged.epoch != self._chat_epoch:
             return True
+        if tagged.context is not None and (self.session is None or
+                (tagged.context.scope, tagged.context.login_id) != (self.session.context.scope, self.session.context.login_id)):
+            return True
+        if tagged.notice:
+            if tagged.context is not None and tagged.context != self.session.context:
+                return True
+            if reply.channel not in ("chat_connect", "chat_stop", "chat_safety", "chat_updates") and tagged.runtime_id != self.chat.runtime_id:
+                return True
+            self._chat_busy.discard({"chat_connect": "connect", "chat_handshake": "handshake", "chat_send": "send",
+                                    "chat_receive": "receive", "chat_safety": "security"}.get(reply.channel))
+            if tagged.notice.login_required:
+                self.logout()
+                self.status.set(tagged.notice.text)
+                return True
+            self.status.set(tagged.notice.text)
+            if reply.channel == "chat_handshake":
+                self._peer_trust_states.clear()
+                self.refresh_trust_states()
+            self._chat_controls()
+            return True
         result = tagged.value
         if not isinstance(result, AuthenticatedResult) or self.session is None:
             return True
@@ -403,8 +498,18 @@ class ChatWindowMixin:
         if reply.channel == "chat_updates":
             if result.context != self.session.context:
                 self._clear_chat()
-                self.session = SessionView(result.context, self.session.username)
+                self.session = replace(self.session, context=result.context)
             self._chat_update(result.value)
+            return True
+        if reply.channel == "chat_safety":
+            if result.context != self.session.context:
+                return True
+            self._chat_busy.discard("security")
+            self._safety = result.value
+            if self._safety is not None:
+                self.device_status.set(SAFETY_LABELS[self._safety.state])
+                self.connection_status.set(SAFETY_LABELS[self._safety.state])
+            self._chat_controls()
             return True
         if result.context != self.session.context:
             return True
@@ -420,6 +525,8 @@ class ChatWindowMixin:
                 self._clear_chat(runtime_id=action.runtime_id, advance_epoch=False)
             self.connection_status.set(LIFECYCLE_LABELS[action.value.status])
             self._chat_connected = action.value.status == LifecycleStatus.CONNECTED
+            if self._chat_connected:
+                self.refresh_trust_states()
         elif action.runtime_id != self.chat.runtime_id:
             return True
         elif reply.channel == "chat_handshake":

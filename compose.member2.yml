@@ -9,6 +9,7 @@ x-member2: &member2
     CHAT_CLIENT_REST_URL: http://server:8000
     CHAT_CLIENT_WS_URL: ws://server:8000/ws
     CHAT_CLIENT_DATA_DIR: /data/client
+    CHAT_CLIENT_SERVER_ID: ${CHAT_CLIENT_SERVER_ID:-infosec-chatroom}
 
 services:
   client-ui:
