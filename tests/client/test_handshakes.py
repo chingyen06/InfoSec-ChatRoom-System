@@ -5,10 +5,12 @@ import base64
 import json
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 from client.application.auth import AuthService, StaleOperationError
 from client.application.context import ApplicationContractError
@@ -127,7 +129,6 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
                 login, DeviceIdentity(login.scope, device, "fixture/x-ref", "fixture/e-ref"),
                 directory=DirectoryService(auth, LocalDatabase(Path(self.temporary.name) / "unused.sqlite3")),
                 transport=wire, security_provider=provider, is_current=auth.accepts, event_sink=sink,
-                handshake_timeout=.15, send_timeout=.1,
             )
             self.auths.append(auth)
             self.services.append(service)
@@ -179,6 +180,9 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
         return progress.session.session_id
 
     async def pending(self):
+        # Only expiry tests use a shortened deadline. Normal real-crypto
+        # fixtures retain the service defaults and the bounded until() wait.
+        self.a._timeout = .15
         self.wires[0].peer = None
         return (await self.a.start_handshake("bob", PEER_DEVICE)).session.session_id
 
@@ -201,6 +205,20 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(event.outgoing_frame is None for event in sink.events if isinstance(event, HandshakeProgress)))
             self.assertNotIn("memory-only", repr(sink.events))
         self.assertFalse(list(Path(self.temporary.name).iterdir()))
+
+    async def test_worker_scheduling_delay_does_not_apply_the_expiry_test_deadline_to_normal_handshakes(self):
+        adapter = self.security[1].adapters[0]
+        receive = adapter.receive_frame
+
+        def scheduled_later(raw):
+            time.sleep(.2)
+            return receive(raw)
+
+        with patch.object(adapter, "receive_frame", scheduled_later):
+            sid = await self.established()
+        self.assertTrue(all(any(event.session.session_id == sid for event in self.active(index)) for index in (0, 1)))
+        self.assertEqual(self.issues(0, HandshakeFailure.TIMEOUT), [])
+        self.assertEqual(self.issues(1, HandshakeFailure.TIMEOUT), [])
 
     async def test_ack_is_only_a_notice_and_cannot_finish_a_handshake(self):
         sid = await self.pending()
@@ -394,6 +412,7 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
                              directory=None, transport=MemoryWire(), is_current=self.auths[0].accepts, event_sink=Sink())
 
     async def test_send_timeout_closes_pending_session_without_retry(self):
+        self.a._send_timeout = .1
         self.wires[0].block_type = "init"
         with self.assertRaises(HandshakeError) as caught:
             await self.a.start_handshake("bob", PEER_DEVICE)

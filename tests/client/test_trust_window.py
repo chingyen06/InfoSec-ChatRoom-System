@@ -103,6 +103,33 @@ class TrustWindowTests(unittest.TestCase):
         self.assertEqual(reopened.inspection.row.state, "trusted")
         self.assertEqual((reopened.expected_x.get(), reopened.expected_e.get()), ("", ""))
 
+    def test_own_fingerprint_view_guides_to_peer_view_where_evidence_is_editable(self):
+        self.window.open_own_trust()
+        own = self.window._trust_dialog
+        self.pump(lambda: not own.busy)
+        self.assertIsNone(own.target)
+        self.assertIn("對方裝置", own.guidance)
+        self.assertFalse(own.approve_button.winfo_ismapped())
+        self.assertTrue(all(not entry.winfo_ismapped() for entry in own.entries))
+        with patch("client.ui.trust_window.messagebox.askokcancel", return_value=True):
+            own.initialize_button.invoke()
+        self.pump(lambda: not own.busy and own.view.status is TrustStatus.READY)
+        self.assertLessEqual(own.local_revoke_button.winfo_rooty() + own.local_revoke_button.winfo_height(),
+                             own.window.winfo_rooty() + own.window.winfo_height())
+        own.close()
+        self.window.open_peer_trust()
+        peer_view = self.window._trust_dialog
+        self.pump(lambda: not peer_view.busy and peer_view.inspection is not None)
+        for entry, value in zip(peer_view.entries, (self.rest.evidence.x25519, self.rest.evidence.ed25519)):
+            self.assertTrue(entry.winfo_ismapped())
+            self.assertFalse(entry.instate(("disabled",)))
+            entry.insert(0, value)
+        peer_view.check.invoke()
+        self.assertFalse(peer_view.approve_button.instate(("disabled",)))
+        peer_view.approve_button.invoke()
+        self.pump(lambda: not peer_view.busy and peer_view.inspection is not None
+                  and peer_view.inspection.row.state == "trusted")
+
     def test_server_key_change_rejects_open_dialog_approval(self):
         dialog = self.dialog()
         self.input_evidence(dialog)

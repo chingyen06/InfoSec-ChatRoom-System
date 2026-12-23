@@ -48,8 +48,10 @@ class TrustDialog:
             f"({self.context.scope.account_id})\n本機裝置 ID：{self.context.device_id or '尚未初始化'}")
         ttk.Label(frame, textvariable=self.binding, wraplength=740).grid(row=0, column=0, columnspan=2, sticky="w")
         self.local, self.peer = tk.StringVar(), tk.StringVar(value="選取對方裝置可查看候選指紋。")
+        peer_widgets = []
         for row, (title, variable) in enumerate((("本機公鑰指紋", self.local), ("選定裝置候選指紋", self.peer)), 1):
-            ttk.Label(frame, text=title).grid(row=row * 2 - 1, column=0, columnspan=2, sticky="w", pady=(10, 2))
+            label = ttk.Label(frame, text=title)
+            label.grid(row=row * 2 - 1, column=0, columnspan=2, sticky="w", pady=(10, 2))
             # Separate fields preserve complete 64-character fingerprints for copying.
             text = tk.Text(frame, height=4 if row == 2 else 2, wrap="none", font=("TkFixedFont", 9))
             text.grid(row=row * 2, column=0, columnspan=2, sticky="ew")
@@ -60,15 +62,22 @@ class TrustDialog:
                 widget.configure(state="disabled")
             variable.trace_add("write", update)
             update()
-        ttk.Label(frame, text="請透過獨立可信管道取得並核對以下兩個指紋；伺服器候選值不會自動作為核准證據。",
+            if row == 2:
+                peer_widgets.extend((label, text))
+        self.guidance = ("請透過獨立可信管道取得並核對以下兩個指紋；伺服器候選值不會自動作為核准證據。" if target else
+                         "這是本機指紋，供另一端核對。要核准對方：關閉此視窗，至「對方裝置」查找並選取裝置，"
+                         "按「加入本地會話」，再開啟聊天區的「指紋／信任…」。")
+        ttk.Label(frame, text=self.guidance,
                   wraplength=740).grid(row=5, column=0, columnspan=2, sticky="w", pady=10)
         self.expected_x, self.expected_e = tk.StringVar(), tk.StringVar()
         self.entries = []
         for row, (label, variable) in enumerate((("預期 X25519", self.expected_x), ("預期 Ed25519", self.expected_e)), 6):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+            field_label = ttk.Label(frame, text=label)
+            field_label.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
             entry = ttk.Entry(frame, textvariable=variable)
             entry.grid(row=row, column=1, sticky="ew")
             self.entries.append(entry)
+            peer_widgets.extend((field_label, entry))
             variable.trace_add("write", lambda *_: self.controls())
         self.confirmed = tk.BooleanVar(value=False)
         self.check = ttk.Checkbutton(frame, text="我已透過獨立管道核對此使用者、裝置及兩個指紋", variable=self.confirmed,
@@ -97,6 +106,14 @@ class TrustDialog:
         self.peer_revoke_button = ttk.Button(revocations, text="撤銷選定裝置信任…",
             command=lambda: parent.open_peer_revocation(self.peer_binding))
         self.peer_revoke_button.pack(side="left", padx=8)
+        if target is None:
+            self.window.title("本機裝置指紋")
+            self.window.geometry("790x440")
+            self.window.minsize(760, 420)
+            for widget in (*peer_widgets, self.check):
+                widget.grid_remove()
+            self.approve_button.pack_forget()
+            self.peer_revoke_button.pack_forget()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
 

@@ -508,6 +508,9 @@ class BrowserApplication:
     async def chat_handshake(self, username, device_id):
         return await self._chat_action(lambda: self.start_handshake(username, device_id))
 
+    async def chat_prepare_peer(self, username, device_id):
+        return await self._chat_action(lambda: self.prepare_peer(username, device_id))
+
     async def chat_send(self, *, local_id, session_id, peer_user_id, peer_device_id, text):
         try:
             if type(text) is not str or not text.strip():

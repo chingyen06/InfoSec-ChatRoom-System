@@ -40,24 +40,62 @@ docker compose run --rm --no-deps server sh -c "pip install -q -r tests/server/r
 
 ## 客戶端
 
-Member 2 統一使用 Docker 內的 Python、Tk 與 WebSocket 依賴，本機只需 Docker 與瀏覽器。從專案根目錄執行：
+需 Docker Desktop（Linux containers）、PowerShell 與瀏覽器，從專案根目錄執行。以下單端環境先依前段準備 `.env`；自訂 `SERVER_ID` 時，另設相同的 `CHAT_CLIENT_SERVER_ID`。
 
 ```powershell
-docker compose -f docker-compose.yml -f compose.member2.yml build client-test
-docker compose -f docker-compose.yml -f compose.member2.yml run --rm --no-deps client-test
-docker compose -f docker-compose.yml -f compose.member2.yml up -d client-demo
-docker compose -f docker-compose.yml -f compose.member2.yml up -d client-ui
+docker compose -f docker-compose.yml -f compose.member2.yml up -d --build client-ui
+docker compose -f docker-compose.yml -f compose.member2.yml up -d --build client-demo
 docker compose -f docker-compose.yml -f compose.member2.yml stop client-ui client-demo
 ```
 
-真實雙端整合驗收（獨立暫存資料庫，預設使用 `main` 的後端）：
+離線展示：`http://localhost:6081/vnc.html?autoconnect=true&resize=scale`（`alice / demo1234`，資料僅暫存）。
+單端正式 UI：`http://localhost:6080/vnc.html?autoconnect=true&resize=scale`，自行註冊，資料保存在 `member2-data` volume，停止服務仍保留。連接埠可用 `M2_DEMO_PORT`／`M2_UI_PORT` 調整。
+
+中文／貼上：先點程式內的輸入欄，再點瀏覽器右下「中文輸入／貼上」→「輸入至程式」；訊息須按「送出訊息」，Enter 為換行。
+
+複製／貼上：點選文字欄位後使用 `Ctrl+A`、`Ctrl+C`、`Ctrl+V`，並允許瀏覽器剪貼簿權限；可複製唯讀訊息及指紋，密碼欄不提供複製。單次上限 4000 字。
+
+## 雙端互動桌面
+
+完整操作步驟與故障排查見 [介面操作教學](docs/UI_GUIDE.md)。
+
+獨立正式 Backend 與資料庫，不需 `.env`：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-backend.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action up
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action status
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action restart
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action stop
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action start
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action down
+```
 
+Alice：[6082](http://localhost:6082/vnc.html?autoconnect=true&resize=scale)；Bob：[6083](http://localhost:6083/vnc.html?autoconnect=true&resize=scale)。各自註冊，無預設帳密。
+兩端登入、建立／解鎖金鑰並初始化，透過獨立管道核對兩個指紋後手動核准；重新連線，兩端按「準備接收」，再由一端「協商安全會話」。
+「我的裝置」只供查看本機指紋；對方的「預期 X25519／Ed25519」請從選取對方裝置後，聊天區的「指紋／信任…」填寫。
+`stop`／`down` 保留資料。以下指令會刪除這組桌面的全部資料：
 
-離線展示：`http://localhost:6081/vnc.html?autoconnect=true&resize=scale`（`alice / demo1234`，資料僅暫存）。
-實際後端介面：`http://localhost:6080/vnc.html?autoconnect=true&resize=scale`，資料保存在 `member2-data` volume，停止服務仍保留。連接埠可用 `M2_DEMO_PORT`／`M2_UI_PORT` 調整。正式身分／信任提供者尚未設定，預設介面維持聊天未就緒。
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/desktop.ps1 -Action reset -ConfirmReset
+```
+
+## 客戶端驗收
+
+```powershell
+# Client／Tk（先依前段準備 .env）
+docker compose -f docker-compose.yml -f compose.member2.yml build client-test
+docker compose -f docker-compose.yml -f compose.member2.yml run --rm --no-deps client-test
+
+# 正式 Provider／Backend，使用獨立暫存資料庫
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-formal-backend.ps1
+
+# 真實雙瀏覽器操作，使用獨立暫存環境
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-desktop.ps1
+
+# 舊 Backend 相容性，僅使用指定分支的 server 快照
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-backend.ps1 -BackendRef main
+powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-backend.ps1 -BackendRef protocol-integration
+```
 
 ## 目錄
 
@@ -66,18 +104,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File client/container/verify-back
 | `client/ui/`、`client/application/` | 登入、裝置初始化、聊天與本地歷史流程 |
 | `client/Dockerfile.member2`、`compose.member2.yml`、`client/container/` | Member 2 共同執行環境、瀏覽器桌面與必要驗收 |
 | `compose.member2.integration.yml` | 獨立後端與暫存 PostgreSQL 整合驗收環境 |
+| `compose.member2.desktop.yml` | 保留獨立資料的雙端 noVNC 與正式 Backend |
+| `compose.member2.formal-test.yml`、`compose.member2.desktop-test.yml` | 隔離正式 Provider／瀏覽器驗收 |
 | `client/domain/` | 帳號範圍與訊息信封模型 |
 | `client/transport/` | REST 與 WebSocket 通訊 |
 | `client/storage/` | 本地 SQLite schema、版本升級與訊息儲存 |
 | `client/integrations/` | MessagingAdapter 與其他成員介面適配 |
 | `client/config.py`、`client/logging_config.py` | 客戶端獨立設定與安全事件日誌 |
 | `tests/client/` | 客戶端單元、隔離整合與 Tk 驗收 |
-| `tests/member2_backend/` | 真實後端雙端 P2 應用驗收 |
+| `tests/member2_backend/` | 真實後端雙端 P2 與正式 Provider 驗收 |
+| `tests/member2_desktop/` | 真實 noVNC 雙端瀏覽器驗收 |
 | `server/app/api/` | REST 與 WebSocket 路由 |
 | `server/app/models.py` | 資料表定義 |
 | `server/app/schemas.py` | 請求與回應格式 |
-| `server/app/auth.py`、`security.py` | 註冊登入、密碼雜湊、JWT |
+| `server/app/auth.py`、`server/app/security.py` | 註冊登入、密碼雜湊、JWT |
 | `server/app/devices.py` | 裝置註冊、公鑰查詢、撤銷 |
-| `server/app/messages.py`、`connections.py` | 訊息儲存與連線管理 |
+| `server/app/messages.py`、`server/app/connections.py` | 訊息儲存與連線管理 |
 | `tests/server/` | Server 整合測試 |
 | `docs/API.md`、`docs/DATABASE.md` | API 規格與資料庫結構 |

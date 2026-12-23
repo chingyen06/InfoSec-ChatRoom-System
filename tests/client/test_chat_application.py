@@ -32,6 +32,16 @@ class ChatApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.app.harness.until(lambda: any(session.state == "active" for session in self.app._messaging.session_snapshots()))
         return progress.value.value.session.session_id
 
+    async def test_prepare_receive_is_bound_to_runtime_and_does_not_start_a_session(self):
+        before = (await self.app.chat_updates()).value.view.runtime_id
+        prepared = await self.app.chat_prepare_peer("bob", PEER_DEVICE)
+        self.assertEqual(prepared.context, self.app._auth.current_session.context.stamp)
+        self.assertEqual(prepared.value.runtime_id, before)
+        self.assertEqual(prepared.value.value.device_id, PEER_DEVICE)
+        self.assertEqual(self.app._messaging.session_snapshots(), ())
+        await self.establish()
+        self.assertTrue(self.app._messaging.session_snapshots())
+
     async def test_chat_update_exposes_only_outbox_metadata_and_guarded_plaintext(self):
         sid = await self.establish()
         await self.app.chat_send(local_id=str(uuid.uuid4()), session_id=sid, peer_user_id=BOB,

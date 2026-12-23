@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from client.application.browser_demo import BOB, DEMO_SERVER, demo_application
+from client.application.browser_demo import BOB, DEMO_SERVER, PEER_DEVICE, demo_application
 from client.ui.worker import AsyncWorker
 
 
@@ -95,7 +95,7 @@ class UiWindowTests(unittest.TestCase):
         self.window.find_peer()
         self.pump_until(lambda: bool(self.window.peer_devices.get_children()))
         row = self.window.peer_devices.item(self.window.peer_devices.get_children()[0], "values")
-        self.assertEqual(row[1:], ("有效", "待驗證"))
+        self.assertEqual(row[1:], ("有效", "待驗證", PEER_DEVICE))
         self.window.peer_username.set("new-query")
         self.assertIsNone(self.window.peer_result)
         self.assertTrue(self.window.open_button.instate(("disabled",)))

@@ -25,7 +25,8 @@ for attempt in {1..100}; do
 done
 xdpyinfo -display "$DISPLAY" >/dev/null
 
-x11vnc -display "$DISPLAY" -rfbport 5900 -localhost -forever -shared -nopw -quiet &
+# This Xvfb desktop has no display manager: initialize selections immediately.
+X11VNC_AVOID_WINDOWS=never x11vnc -display "$DISPLAY" -rfbport 5900 -localhost -forever -shared -nopw -quiet -noprimary -nosetprimary &
 pids+=("$!")
 websockify --web=/usr/share/novnc/ --auth-plugin=websockify.auth_plugins.ExpectOrigin \
     --auth-source="$M2_DESKTOP_ORIGINS" 0.0.0.0:6080 127.0.0.1:5900 &

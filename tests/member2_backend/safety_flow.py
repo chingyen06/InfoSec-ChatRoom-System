@@ -23,12 +23,14 @@ async def exercise(endpoint, server_id, root):
             assert (await local[0].start_messaging()).status is LifecycleStatus.CONNECTED
         await b[0].prepare_peer(a[1], a[3].device_id)
         sid = (await a[0].start_handshake(b[1], b[3].device_id)).session.session_id
-        while not any(item.session_id == sid and item.state == "active"
-                      for item in (await b[0].chat_updates()).value.sessions):
-            await asyncio.sleep(.01)
+        for local in (a, b):
+            while not any(item.session_id == sid and item.state == "active"
+                          for item in (await local[0].chat_updates()).value.sessions):
+                await asyncio.sleep(.01)
         local_id = str(uuid4())
-        await a[0].chat_send(local_id=local_id, session_id=sid,
+        sent = await a[0].chat_send(local_id=local_id, session_id=sid,
             peer_user_id=b[2], peer_device_id=b[3].device_id, text="verified current session")
+        assert sent.value.value.status in ("awaiting_confirmation", "terminal")
         outbox = OutboxRepository(a[0]._database, a[3].scope, a[0]._device_integrations.key_access.root)
         while (message_id := outbox.get(local_id, a[3].device_id).server_message_id) is None:
             await asyncio.sleep(.01)

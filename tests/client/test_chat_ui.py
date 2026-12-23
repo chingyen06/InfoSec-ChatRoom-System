@@ -14,6 +14,7 @@ from unittest.mock import patch
 from client.application.auth import AuthenticatedResult
 from client.application.browser import ChatAction, MessageContent
 from client.application.events import FrameReceived
+from client.application.handshake_events import HandshakeFailure, HandshakeIssue
 from client.application.lifecycle import ContentStatus
 from client.application.messaging_events import RemoteNotice
 from client.config import ClientSettings
@@ -111,6 +112,20 @@ class ChatUiTests(unittest.TestCase):
         self.pump(lambda: bool(w.outbox_tree.get_children()))
         return w.outbox_tree.get_children()[0]
 
+    def test_pasted_chinese_enables_send_and_enter_does_not_send_during_text_input(self):
+        self.ready()
+        field = self.window.message_input
+        field.insert("1.0", "中文貼上，不直接送出")
+        self.pump(lambda: not self.window.send_button.instate(("disabled",)))
+        field.focus_force()
+        field.mark_set("insert", "end-1c")
+        field.event_generate("<Return>")
+        self.root.update()
+        self.assertEqual(field.get("1.0", "end-1c"), "中文貼上，不直接送出\n")
+        self.assertEqual(self.window.outbox_tree.get_children(), ())
+        self.window.send_button.invoke()
+        self.pump(lambda: bool(self.window.outbox_tree.get_children()))
+
     def test_real_controls_handshake_send_echo_and_incoming_plaintext(self):
         self.ready()
         local_id = self.send("你好，Bob")
@@ -175,6 +190,97 @@ class ChatUiTests(unittest.TestCase):
         self.assertIsNone(self.window.chat.active_session(BOB, PEER_DEVICE))
         self.assertTrue(self.window.send_button.instate(("disabled",)))
         self.assertIn("安全確認", self.window.status.get())
+
+    def test_prepare_receive_control_does_not_enable_send_until_handshake(self):
+        self.login()
+        self.window.prepare_button.invoke()
+        self.pump(lambda: "已核對信任並準備接收" in self.window.status.get())
+        self.assertIsNone(self.window.chat.active_session(BOB, PEER_DEVICE))
+        self.window.message_input.insert("1.0", "still requires a confirmed session")
+        self.window._chat_controls()
+        self.assertTrue(self.window.send_button.instate(("disabled",)))
+        self.window.handshake_button.invoke()
+        self.pump(lambda: self.window.chat.active_session(BOB, PEER_DEVICE) is not None)
+
+    def test_server_offline_error_remains_visible_after_timeout_and_ack(self):
+        self.login()
+        w = self.window
+        w._chat_event(HandshakeIssue(w.session.context, HandshakeFailure.PEER_UNAVAILABLE))
+        w._chat_event(RemoteNotice(w.session.context, "error", None, None, "device_offline"))
+        self.assertIn("device_offline", w.status.get())
+        self.assertIn("裝置 ID", w.status.get())
+        w._chat_event(HandshakeIssue(w.session.context, HandshakeFailure.TIMEOUT))
+        w._chat_event(RemoteNotice(w.session.context, "key_exchange_ack", None, None, None))
+        self.assertIn("device_offline", w.transport_notice.get())
+        self.assertTrue(w.transport_notice_entry.instate(("readonly",)))
+        self.assertIsNone(w.chat.active_session(BOB, PEER_DEVICE))
+        w.message_input.insert("1.0", "not ready")
+        w._chat_controls()
+        self.assertTrue(w.send_button.instate(("disabled",)))
+
+    def test_server_error_display_does_not_expose_unknown_code_or_revoke_local_session(self):
+        self.ready()
+        w = self.window
+        session = w.chat.active_session(BOB, PEER_DEVICE)
+        for code in ("identity_mismatch", "invalid_message", "unknown_session", "device_revoked"):
+            w._chat_event(RemoteNotice(w.session.context, "error", None, None, code))
+            self.assertIn(code, w.transport_notice.get())
+            self.assertEqual(w.chat.active_session(BOB, PEER_DEVICE), session)
+        w._chat_event(RemoteNotice(w.session.context, "error", None, None, "untrusted-remote-text"))
+        self.assertNotIn("untrusted-remote-text", w.status.get() + w.transport_notice.get())
+        self.assertIn("未識別", w.transport_notice.get())
+
+    def test_logout_clears_previous_transport_diagnostic(self):
+        self.login()
+        w = self.window
+        w._chat_event(RemoteNotice(w.session.context, "error", None, None, "device_not_found"))
+        w.logout_button.invoke()
+        self.pump(lambda: w.session is None)
+        self.assertEqual(w.transport_notice.get(), "最近傳輸錯誤：無。")
+
+    def test_current_local_device_is_visible_first_among_same_named_older_devices(self):
+        self.login()
+        w = self.window
+        self.pump(lambda: bool(w._own_candidates))
+        current = replace(next(item for item in w._own_candidates if item.device_id == DEVICE), name="同名裝置")
+        older = replace(current, device_id=str(uuid.uuid4()))
+        w._own_candidates = (older, current)
+        w.own_devices.selection_remove(*w.own_devices.selection())
+        w._fill_devices(w.own_devices, w._own_candidates)
+        self.assertEqual(w.own_devices.get_children()[0], DEVICE)
+        self.assertEqual(w.own_devices.selection(), (DEVICE,))
+        self.assertEqual(w.own_devices.set(DEVICE, "本機"), "目前本機")
+        w.own_devices.selection_set(older.device_id)
+        w.show_device_info(w.own_devices)
+        info = w._device_info_dialog
+        self.assertEqual((info.local_id.get(), info.selected_id.get()), (DEVICE, older.device_id))
+        w._fill_devices(w.own_devices, w._own_candidates)
+        self.assertEqual(w.own_devices.selection(), (older.device_id,))
+        w.logout_button.invoke()
+        self.assertTrue(info.closed)
+
+    def test_public_device_info_copies_complete_id_without_interrupting_active_session(self):
+        from client.ui.clipboard import decode
+        self.ready()
+        w = self.window
+        context = w.session.context
+        session = w.chat.active_session(BOB, PEER_DEVICE)
+        self.assertEqual(w.peer_devices.set(PEER_DEVICE, "裝置 ID"), PEER_DEVICE)
+        w.peer_devices.focus_force()
+        w.peer_devices.event_generate("<Return>")
+        self.root.update()
+        info = w._device_info_dialog
+        self.assertEqual((info.local_id.get(), info.selected_id.get()), (DEVICE, PEER_DEVICE))
+        field = info.entries[1]
+        field.focus_force()
+        field.event_generate("<Control-a>")
+        field.event_generate("<Control-c>")
+        self.root.update()
+        self.assertEqual(decode(self.root.clipboard_get())[0], PEER_DEVICE)
+        info.close_button.invoke()
+        self.assertEqual(w.session.context, context)
+        self.assertTrue(w._chat_connected)
+        self.assertEqual(w.chat.active_session(BOB, PEER_DEVICE), session)
 
     def test_post_crypto_save_failure_retry_button_saves_without_redecrypting(self):
         self.ready()

@@ -1,0 +1,7 @@
+FROM mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0
+RUN python -m pip install --no-cache-dir playwright==1.66.0 greenlet==3.5.6
+WORKDIR /app
+COPY tests/member2_desktop/ /app/tests/member2_desktop/
+RUN touch /app/tests/__init__.py && mkdir -p /evidence && chown -R 10001:10001 /evidence
+USER 10001:10001
+ENTRYPOINT ["python", "-m", "tests.member2_desktop.browser_flow"]

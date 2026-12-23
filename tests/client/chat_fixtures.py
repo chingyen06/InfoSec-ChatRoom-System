@@ -31,7 +31,7 @@ class EchoWire(handshakes.MemoryWire):
 
 
 class ChatApplication(BrowserApplication):
-    def __init__(self, settings):
+    def __init__(self, settings, *, backup_security_provider=None):
         self.provider = MemoryProvider(AccountScope(SERVER, ALICE))
         self.approved = {}
         self.security = handshakes.FixtureSecurity(self.provider.e_private, self.approved)
@@ -39,6 +39,7 @@ class ChatApplication(BrowserApplication):
         self.wires = []
         super().__init__(settings, client_factory=lambda settings: FakeRestClient(self.rest),
                          identity_provider=self.provider, security_provider=self.security,
+                         backup_security_provider=backup_security_provider,
                          transport_factory=self.make_wire)
 
     async def login(self, server, username, password):

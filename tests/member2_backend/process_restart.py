@@ -1,0 +1,156 @@
+"""Two real client processes and a genuine replacement process sharing its vault."""
+
+import asyncio
+import json
+import secrets
+import sys
+from uuid import uuid4
+
+from tests.device.backend_auth import run_backend
+
+
+class PeerProcess:
+    def __init__(self, process):
+        self.process, self.serial = process, 0
+
+    @classmethod
+    async def start(cls):
+        return cls(await asyncio.create_subprocess_exec(sys.executable, "-m", "tests.member2_backend.process_peer",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE))
+
+    async def request(self, op, **data):
+        self.serial += 1
+        self.process.stdin.write((json.dumps(dict(data, op=op, id=self.serial)) + "\n").encode())
+        await self.process.stdin.drain()
+        line = await self.process.stdout.readline()
+        assert line, "Client process exited before responding"
+        result = json.loads(line)
+        assert result["id"] == self.serial, "Out-of-order client process response"
+        assert result["ok"], "Client operation failed: " + result.get("error", "unknown")
+        return result["value"]
+
+    async def close(self):
+        if self.process.returncode is not None:
+            return
+        try:
+            result = await asyncio.wait_for(self.request("quit"), 5)
+            assert result["closed"] and result["grant_cleared"]
+        finally:
+            if self.process.returncode is None:
+                try:
+                    await asyncio.wait_for(self.process.wait(), 5)
+                except TimeoutError:
+                    self.process.kill()
+                    await self.process.wait()
+        assert self.process.returncode == 0
+
+
+async def wait_session(peer, session):
+    while session not in await peer.request("sessions"):
+        await asyncio.sleep(.01)
+
+
+async def exchange(sender, recipient, remote, sid):
+    local_id, text = str(uuid4()), secrets.token_hex(24)
+    await sender.request("send", local_id=local_id, session=sid, user=remote["user"], device=remote["device"], text=text)
+    while (row := await sender.request("outbox", local_id=local_id))["message_id"] is None:
+        await asyncio.sleep(.01)
+    assert text not in row["frame"]
+    while (content := await recipient.request("content", message_id=row["message_id"]))["state"] != "available":
+        await asyncio.sleep(.01)
+    assert content["text"] == text
+    return row["message_id"]
+
+
+async def exercise(endpoint, server_id, root):
+    url, processes = f"http://{endpoint}", []
+    settings, metadata = [], []
+    try:
+        for name in ("alice", "bob"):
+            peer = await PeerProcess.start()
+            processes.append(peer)
+            options = {"url": url, "server_id": server_id, "root": str(root / name),
+                       "username": "u" + uuid4().hex[:12], "password": secrets.token_hex(16),
+                       "secret": secrets.token_hex(32)}
+            settings.append(options)
+        metadata = list(await asyncio.gather(*(peer.request("boot", **options, create=True)
+            for peer, options in zip(processes, settings))))
+        a, b = processes
+        original_a, original_b = metadata
+        assert original_a["pid"] != original_b["pid"]
+        evidence = await asyncio.gather(*(peer.request("initialize_trust") for peer in processes))
+        async def approve(local, other):
+            inspected = await local.request("inspect", username=settings[other]["username"], device=metadata[other]["device"])
+            assert inspected["state"] == "unverified"
+            assert await local.request("approve", ticket=inspected["ticket"], evidence=evidence[other]) == "trusted"
+        await asyncio.gather(approve(a, 1), approve(b, 0))
+        first_connections = []
+        for trace in await asyncio.gather(*(peer.request("start") for peer in processes)):
+            assert trace["state"] == "connected" and trace["connection"] and trace["readers"] == 1
+            assert trace["received"] == ["auth_challenge", "auth_ok"] and trace["sent"] == ["auth_proof"]
+            first_connections.append(trace["connection"])
+        await b.request("prepare", username=settings[0]["username"], device=original_a["device"])
+        old = await a.request("handshake", username=settings[1]["username"], device=original_b["device"])
+        await wait_session(a, old)
+        await wait_session(b, old)
+        message_id = await exchange(a, b, original_b, old)
+        await exchange(b, a, original_a, old)
+        await b.close()
+        assert b.process.returncode == 0
+        assert await a.request("stop")
+        replacement = await PeerProcess.start()
+        processes.append(replacement)
+        restored = await replacement.request("boot", **settings[1], create=False)
+        assert restored["pid"] != original_b["pid"]
+        assert restored["device"] == original_b["device"] and restored["trust"] == "ready"
+        assert await replacement.request("sessions") == []
+        assert (await replacement.request("content", message_id=message_id)) == {"state": "missing_keys", "text": None}
+        history = await replacement.request("history", user=original_a["user"], session=old)
+        assert history == {"fetched": 2, "duplicates": 2}
+        traces = await asyncio.gather(a.request("start"), replacement.request("start"))
+        for index, trace in enumerate(traces):
+            assert trace["connection"] != first_connections[index]
+            assert trace["received"] == ["auth_challenge", "auth_ok"] and trace["readers"] == 1
+            assert trace["sent"] == ["auth_proof"]
+        inspected = await replacement.request("inspect", username=settings[0]["username"], device=original_a["device"])
+        assert inspected["state"] == "trusted"
+        await replacement.request("prepare", username=settings[0]["username"], device=original_a["device"])
+        fresh = await a.request("handshake", username=settings[1]["username"], device=original_b["device"])
+        assert fresh != old
+        await wait_session(a, fresh)
+        await wait_session(replacement, fresh)
+        await exchange(replacement, a, original_a, fresh)
+        assert (await replacement.request("content", message_id=message_id))["state"] == "missing_keys"
+    finally:
+        for peer in reversed(processes):
+            await peer.close()
+
+
+def test_two_client_processes_restart_reauthenticates_and_keeps_history_ciphertext(tmp_path):
+    run_backend(tmp_path, exercise)
+
+
+async def revoked_restart(endpoint, server_id, root):
+    options = {"url": f"http://{endpoint}", "server_id": server_id, "root": str(root),
+               "username": "u" + uuid4().hex[:12], "password": secrets.token_hex(16),
+               "secret": secrets.token_hex(32)}
+    first = await PeerProcess.start()
+    replacement = None
+    try:
+        original = await first.request("boot", **options, create=True)
+        await first.request("start")
+        assert await first.request("revoke") == {"keys": True, "metadata": True, "server": "confirmed"}
+        await first.close()
+        replacement = await PeerProcess.start()
+        restored = await replacement.request("boot", **options, create=False)
+        assert original["pid"] != restored["pid"]
+        assert restored["keys"] == restored["safety"] == "revoked"
+        assert await replacement.request("start_blocked") == {"blocked": True, "connections": 0}
+    finally:
+        if replacement is not None:
+            await replacement.close()
+        await first.close()
+
+
+def test_local_revocation_persists_across_real_client_process_restart(tmp_path):
+    run_backend(tmp_path, revoked_restart)

@@ -11,8 +11,10 @@ from client.application.device_initialization import DeviceInitStatus
 from client.application.device_keys import DeviceKeyStatus
 from client.application.directory import DeviceAvailability, PeerStatus
 from client.ui.chat_window import ChatWindowMixin
+from client.ui.clipboard import DesktopClipboard
 from client.ui.recovery_window import RecoveryDialog
 from client.ui.device_keys_window import DeviceKeysDialog, LABELS as DEVICE_KEY_LABELS
+from client.ui.device_info_window import DeviceInfoDialog
 from client.ui.trust_window import TrustDialog, STATE_LABELS
 from client.ui.revocation_window import RevocationDialog
 
@@ -30,6 +32,7 @@ class BrowserWindow(ChatWindowMixin):
         self._demo = demo
         self._recovery_dialog = None
         self._device_keys_dialog = None
+        self._device_info_dialog = None
         self._trust_dialog = None
         self._revocation_dialog = None
         self._own_candidates = ()
@@ -70,6 +73,7 @@ class BrowserWindow(ChatWindowMixin):
         ttk.Label(root, textvariable=self.status, padding=(24, 2), style="Muted.TLabel", wraplength=1000).grid(row=2, column=0, sticky="ew")
         self._build_login(server_url)
         self._build_workspace()
+        self._clipboard = DesktopClipboard(root, notify=self.status.set)
         self._show_login()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_id = root.after(40, self._poll)
@@ -144,7 +148,8 @@ class BrowserWindow(ChatWindowMixin):
         tabs = ttk.Notebook(search)
         tabs.grid(row=2, column=0, columnspan=3, sticky="ew")
         peer_tab = ttk.Frame(tabs)
-        frame, self.peer_devices = self._tree(peer_tab, ("裝置", "狀態", "公鑰信任"), (210, 140, 170))
+        frame, self.peer_devices = self._tree(peer_tab, ("裝置", "狀態", "公鑰信任", "裝置 ID"), (110, 70, 90, 250))
+        self.peer_devices.heading("狀態", text="註冊狀態")
         self.peer_devices.configure(height=1)
         frame.pack(fill="both", expand=True)
         self._build_peer_chat(peer_tab)
@@ -164,6 +169,10 @@ class BrowserWindow(ChatWindowMixin):
         self.device_key_status = self.device_status
         frame, self.own_devices = self._tree(own_tab, ("裝置", "狀態", "公鑰信任", "裝置 ID", "本機"), (110, 70, 90, 200, 80))
         self.own_devices.configure(height=1)
+        self.own_devices.heading("狀態", text="註冊狀態")
+        for tree in (self.own_devices, self.peer_devices):
+            tree.bind("<Double-1>", lambda event, widget=tree: self.show_device_info(widget))
+            tree.bind("<Return>", lambda event, widget=tree: self.show_device_info(widget))
         self.own_devices.tag_configure("revoked", foreground="#a13b3b")
         frame.pack(fill="both", expand=True)
         tabs.add(own_tab, text="我的裝置")
@@ -358,13 +367,38 @@ class BrowserWindow(ChatWindowMixin):
             self._chat_controls()
 
     def _fill_devices(self, tree, devices):
+        selected = tree.selection()
         tree.delete(*tree.get_children())
         labels = {DeviceAvailability.ACTIVE: "有效", DeviceAvailability.REVOKED: "已撤銷", DeviceAvailability.UNKNOWN: "有效狀態未知"}
+        local_id = self.session.context.device_id if self.session else None
+        if tree is self.own_devices:
+            devices = sorted(devices, key=lambda device: device.device_id != local_id)
         for device in devices:
-            values = (device.name, labels[device.availability], "待驗證")
+            values = (device.name, labels[device.availability], "待驗證", device.device_id)
             if tree is self.own_devices:
-                values += (device.device_id, "目前本機" if self.session and self.session.context.device_id == device.device_id else "—")
+                values += ("目前本機" if local_id == device.device_id else "—",)
             tree.insert("", "end", iid=device.device_id, values=values, tags=(device.availability.value,))
+        target = selected[0] if selected and tree.exists(selected[0]) else (
+            local_id if tree is self.own_devices and local_id and tree.exists(local_id) else None)
+        if target:
+            tree.selection_set(target)
+            tree.focus(target)
+            tree.see(target)
+
+    def show_device_info(self, tree):
+        if self.session is None or not tree.selection():
+            return "break"
+        candidates = self._own_candidates if tree is self.own_devices else (
+            self.peer_result.value.devices if self.peer_result else ())
+        candidate = next((item for item in candidates if item.device_id == tree.selection()[0]), None)
+        if candidate is not None:
+            self._close_device_info()
+            self._device_info_dialog = DeviceInfoDialog(self, candidate, own=tree is self.own_devices)
+        return "break"
+
+    def _close_device_info(self):
+        if self._device_info_dialog is not None:
+            self._device_info_dialog.close()
 
     def refresh_trust_states(self):
         if self.session is None or not self.session.trust_required:
@@ -494,7 +528,7 @@ class BrowserWindow(ChatWindowMixin):
                 return
             self.peer_result = value
             peer = value.value
-            messages = {PeerStatus.USER_NOT_FOUND: "找不到此帳號。", PeerStatus.NO_ACTIVE_DEVICES: "對方沒有有效裝置，仍可開啟本地歷史。", PeerStatus.CANDIDATES_AVAILABLE: "已找到有效裝置；公鑰仍待驗證。"}
+            messages = {PeerStatus.USER_NOT_FOUND: "找不到此帳號。", PeerStatus.NO_ACTIVE_DEVICES: "對方沒有有效裝置，仍可開啟本地歷史。", PeerStatus.CANDIDATES_AVAILABLE: "已找到已註冊裝置；不代表在線。"}
             self.peer_status.set((peer.user.username + "：" if peer.user else "") + messages[peer.status])
             self._fill_devices(self.peer_devices, peer.devices)
             self._peer_trust_states.clear()

@@ -31,6 +31,32 @@ HANDSHAKE_LABELS = {
     HandshakeFailure.TRUST_CHANGED: "裝置信任已改變，請重新確認。",
     HandshakeFailure.PROTOCOL_FAILED: "安全驗證失敗，訊息未交付。",
 }
+TRANSPORT_ERROR_LABELS = {
+    "device_offline": "對方選定的裝置未連線；請比對兩端裝置 ID，確認該裝置已啟動連線，再重新協商。",
+    "recipient_not_found": "找不到對方帳號；請重新查找帳號及裝置。",
+    "device_not_found": "找不到對應裝置；請重新查找並比對兩端裝置 ID。",
+    "device_revoked": "裝置被伺服器回報為不可用；請重新查核裝置狀態，此提示不代表本機永久撤銷。",
+    "device_required": "連線缺少裝置識別；請停止連線、確認初始化後重新啟動連線。",
+    "identity_mismatch": "協商封包的帳號、裝置或方向不符；請比對兩端選定裝置後重新連線。",
+    "unknown_session": "伺服器找不到對應的協商起始封包；請重新協商。",
+    "session_conflict": "協商識別碼與既有裝置組合衝突；請停止連線後重新啟動並協商。",
+    "invalid_message": "伺服器拒絕封包格式；請回報此錯誤碼以核對 Client／Backend 版本。",
+    "server_error": "伺服器暫時無法處理封包；請稍後再試，送件結果請查看送件狀態。",
+    "duplicate_sequence": "伺服器回報封包序號衝突；請查看送件狀態，不要另送相同訊息。",
+    "downgrade_rejected": "伺服器拒絕較低安全版本的封包；請確認兩端使用相容版本。",
+    "auth_required": "連線需要裝置認證；請確認初始化後重新連線。",
+    "auth_failed": "裝置認證被伺服器拒絕；請重新查核本機裝置後連線。",
+    "challenge_expired": "裝置認證挑戰已逾時；請重新連線。",
+}
+
+
+def transport_error_label(code):
+    """Only display known API codes and local text, never remote error details."""
+    if type(code) is str and code in TRANSPORT_ERROR_LABELS:
+        return f"伺服器回報（{code}）：{TRANSPORT_ERROR_LABELS[code]}"
+    return "伺服器回報未識別的傳輸錯誤；請確認 Client／Backend 版本。"
+
+
 RECEIVE_LABELS = {
     ReceiveStatus.DELIVERED: "已驗證／已解密（本次記憶體）", ReceiveStatus.DUPLICATE: "重複訊息已略過",
     ReceiveStatus.PENDING_SAVE_FAILED: "密文保存失敗，可重試接收", ReceiveStatus.STATE_SAVE_FAILED: "狀態保存失敗，可重試保存",

@@ -23,6 +23,8 @@ RUN useradd --uid 10001 --create-home --shell /bin/bash client \
     && install -d -m 1777 /tmp/.X11-unix
 COPY client/ /app/client/
 COPY tests/ /app/tests/
+COPY client/container/novnc/m2-text-input.js /usr/share/novnc/m2-text-input.js
+RUN sed -i 's|</body>|<script type="module" src="m2-text-input.js"></script></body>|' /usr/share/novnc/vnc.html
 RUN chmod +x /app/client/container/run.sh
 USER client
 ENV CHAT_CLIENT_CONTAINER=1
