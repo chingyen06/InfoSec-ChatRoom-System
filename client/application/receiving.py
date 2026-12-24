@@ -14,6 +14,7 @@ closing this service at logout/reinitialization and clearing delivered plaintext
 import asyncio
 from dataclasses import dataclass
 
+from client.application.archives import ArchiveTicket
 from client.application.auth import StaleOperationError
 from client.application.context import ApplicationContractError, ContextStamp
 from client.application.events import FrameReceived
@@ -34,11 +35,13 @@ class _Completion:
     envelope: MessageEnvelope
     completion: ReceiveCompletion
     event: PlaintextReceived | None = None
+    archive: ArchiveTicket | None = None
 
 
 class ReceiveService:
     def __init__(self, context: ContextStamp, repository, messenger, *, is_current, event_sink,
-                 max_buffered=64, max_buffer_bytes=2 * 1024 * 1024):
+                 max_buffered=64, max_buffer_bytes=2 * 1024 * 1024, archive=None):
+        self._archive = archive
         if (type(context) is not ContextStamp or context.device_id is None or repository.scope != context.scope
                 or not callable(is_current) or type(max_buffered) is not int or not 1 <= max_buffered <= 1024
                 or type(max_buffer_bytes) is not int or not 1 <= max_buffer_bytes <= 16 * 1024 * 1024):
@@ -91,6 +94,7 @@ class ReceiveService:
         completions = [item for key, item in self._completions.items() if key != message_id]
         inputs = [frame for key, frame in self._inputs.items() if key != message_id]
         used = sum(self._size(item.envelope.raw_json) + (self._size(item.event.raw_frame) + len(item.event.plaintext) if item.event else 0)
+                   + (len(item.archive.sealed) if item.archive is not None else 0)
                    for item in completions) + sum(self._size(frame.raw_frame) for frame in inputs)
         return len(completions) + len(inputs) < self._limit and used + cost <= self._bytes_limit
 
@@ -162,7 +166,11 @@ class ReceiveService:
                 if not self._matches(event, frame, envelope) or len(event.plaintext) > candidate.plaintext_bound:
                     completion = _Completion(envelope, ReceiveCompletion.UNCERTAIN)
                 else:
-                    completion = _Completion(envelope, ReceiveCompletion.VERIFIED, event)
+                    ticket = self._archive.received(self.context, envelope, event) if self._archive else None
+                    if isinstance(ticket, ArchiveTicket) and not self._room(message_id, cost + len(ticket.sealed)):
+                        self._archive.failed = True
+                        ticket = None
+                    completion = _Completion(envelope, ReceiveCompletion.VERIFIED, event, ticket)
             except StaleOperationError:
                 raise
             except asyncio.CancelledError:
@@ -196,6 +204,9 @@ class ReceiveService:
         self._completions.pop(message_id, None)
         self._check()
         if proof.event is not None:
+            if proof.archive is not None:
+                await self._archive.commit(proof.archive, proof.envelope)
+                self._check()
             try:
                 self._sink.publish(proof.event)
             except Exception:

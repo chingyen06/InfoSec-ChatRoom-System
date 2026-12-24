@@ -67,7 +67,7 @@ async def exchange(sender, recipient, remote, sid):
     return row["message_id"]
 
 
-async def exercise(endpoint, server_id, root):
+async def exercise(endpoint, server_id, root, *, capture=False):
     url, processes = f"http://{endpoint}", []
     settings, metadata = [], []
     try:
@@ -98,11 +98,30 @@ async def exercise(endpoint, server_id, root):
         old = await a.request("handshake", username=settings[1]["username"], device=original_b["device"])
         await wait_session(a, old)
         await wait_session(b, old)
+        if capture:
+            password = secrets.token_hex(32)
+            assert await b.request("archive", action="create", password=password) == "enabled"
         message_id = await exchange(a, b, original_b, old)
-        await exchange(b, a, original_a, old)
+        sent_id = await exchange(b, a, original_a, old)
+        if capture:
+            incoming = (await b.request("content", message_id=message_id))["text"]
+            outgoing = (await a.request("content", message_id=sent_id))["text"]
+            assert incoming and outgoing
+            for _ in range(100):
+                if (await b.request("content", message_id=sent_id))["state"] == "archived_sent":
+                    break
+                await asyncio.sleep(.01)
+            assert await b.request("content", message_id=sent_id) == {"state": "archived_sent", "text": outgoing}
+            assert await b.request("provision_backup") == "key_created"
+            assert await b.request("backup") == "backed_up"
         await b.close()
         assert b.process.returncode == 0
         assert await a.request("stop")
+        if capture:
+            database = LocalDatabase(root / "bob" / DATABASE_FILENAME)
+            with closing(database.connect()) as db, db:
+                assert db.execute("SELECT COUNT(*) FROM encrypted_history").fetchone()[0] == 2
+                db.execute("DELETE FROM encrypted_history")
         replacement = await PeerProcess.start()
         processes.append(replacement)
         restored = await replacement.request("boot", **settings[1], create=False)
@@ -110,6 +129,21 @@ async def exercise(endpoint, server_id, root):
         assert restored["device"] == original_b["device"] and restored["trust"] == "ready"
         assert await replacement.request("sessions") == []
         assert (await replacement.request("content", message_id=message_id)) == {"state": "missing_keys", "text": None}
+        if capture:
+            assert (await replacement.request("preview"))["status"] == "key_unavailable"
+            assert await replacement.request("archive", action="read", password=password) == "read_only"
+            view = await replacement.request("preview")
+            assert view["status"] == "preview_ready"
+            assert (await replacement.request("content", message_id=message_id))["state"] == "missing_keys"
+            assert (await replacement.request("restore", preview=view["preview"]))["status"] == "restored"
+            assert await replacement.request("content", message_id=message_id) == {
+                "state": "archived_received", "text": incoming}
+            assert await replacement.request("content", message_id=sent_id) == {
+                "state": "archived_sent", "text": outgoing}
+            assert await replacement.request("sessions") == []
+            assert await replacement.request("archive", action="lock", password="") == "locked"
+            assert (await replacement.request("content", message_id=message_id))["state"] == "missing_keys"
+            return
         history = await replacement.request("history", user=original_a["user"], session=old)
         assert history == {"fetched": 2, "duplicates": 2}
         traces = await asyncio.gather(a.request("start"), replacement.request("start"))
@@ -129,6 +163,12 @@ async def exercise(endpoint, server_id, root):
     finally:
         for peer in reversed(processes):
             await peer.close()
+
+
+def test_archive_restart_and_same_device_restore_without_live_session(tmp_path):
+    async def scenario(endpoint, server_id, root):
+        await exercise(endpoint, server_id, root, capture=True)
+    run_backend(tmp_path, scenario)
 
 
 def test_two_client_processes_restart_reauthenticates_and_keeps_history_ciphertext(tmp_path):

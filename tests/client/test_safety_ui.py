@@ -94,6 +94,29 @@ class SafetyUiTests(unittest.TestCase):
         self.assertFalse(w.connect_button.instate(("disabled",)))
         self.assertTrue(w.backup_button.instate(("disabled",)))
 
+    def test_archive_consent_read_only_and_lock_clear_visible_content(self):
+        w = self.window
+        self.assertTrue(w.archive.button.instate(("disabled",)))
+        self.ready()
+        with patch("client.ui.archive_window.messagebox.askokcancel", return_value=False), \
+                patch("client.ui.archive_window.simpledialog.askstring") as prompt:
+            w.archive.change("create")
+            prompt.assert_not_called()
+        self.assertEqual(w.archive.state, "locked")
+        password = uuid4().hex
+        with patch("client.ui.archive_window.messagebox.askokcancel", return_value=True), \
+                patch("client.ui.archive_window.simpledialog.askstring", return_value=password):
+            w.archive.change("create")
+            self.pump(lambda: w.archive.pending is None and w.archive.state == "enabled")
+            w.archive.change("read")
+            self.pump(lambda: w.archive.pending is None and w.archive.state == "read_only")
+        self.assertNotIn(password, w.status.get())
+        w.archive.expires = time.time() + 30
+        w.details.set("sample content")
+        w.archive.change("lock")
+        self.assertNotIn("sample content", w.details.get())
+        self.pump(lambda: w.archive.pending is None and w.archive.state == "locked")
+
     def test_backup_key_requires_confirmation_and_enables_ciphertext_backup(self):
         w = self.window
         self.assertTrue(w.backup_key_button.instate(("disabled",)))

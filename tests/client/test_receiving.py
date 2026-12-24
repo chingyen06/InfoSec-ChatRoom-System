@@ -239,6 +239,26 @@ class ReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.retry_pending(second_id)).status, ReceiveStatus.DELIVERED)
         self.assertEqual(self.verifier.calls, 2)
 
+    async def test_archive_capture_requires_authenticated_receive_and_committed_state(self):
+        from unittest.mock import Mock, AsyncMock
+
+        archive = Mock()
+        archive.commit = AsyncMock()
+        self.service._archive = archive
+        for index, reason in enumerate(("missing_keys", "authentication_failed", "replay_rejected")):
+            self.verifier.error = MessagingBridgeError("protocol", reason=reason)
+            await self.service.receive(incoming(self.context, sequence=index + 2))
+        archive.received.assert_not_called()
+        archive.commit.assert_not_awaited()
+        self.verifier.error = None
+        with patch.object(ReceiveRepository, "complete", side_effect=LocalDatabaseError("fixture")):
+            self.assertEqual((await self.service.receive(self.frame)).status, ReceiveStatus.STATE_SAVE_FAILED)
+        archive.received.assert_called_once()
+        archive.commit.assert_not_awaited()
+        await self.service.receive(self.frame)
+        await self.service.receive(self.frame)
+        archive.commit.assert_awaited_once_with(archive.received.return_value, self.envelope)
+
     async def test_protocol_failure_categories_are_persisted_without_plaintext_or_retries(self):
         for index, (reason, status, verification) in enumerate((
                 ("missing_keys", ReceiveStatus.MISSING_KEYS, "missing_key"),

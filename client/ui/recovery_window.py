@@ -20,7 +20,7 @@ LABELS = {
     BackupStatus.PREVIEW_CHANGED: "備份檔案已變更，請重新檢查恢復。",
     BackupStatus.ALREADY_EXISTS: "備份檔名已存在，請改用新檔名。",
     BackupStatus.CONFLICT: "發現內容衝突，未匯入訊息。",
-    BackupStatus.KEY_UNAVAILABLE: "備份金鑰無法取得；不會產生替代金鑰。",
+    BackupStatus.KEY_UNAVAILABLE: "請檢查備份金鑰。含歷史副本的備份需先解鎖副本。",
     BackupStatus.INTEGRITY_FAILED: "備份驗證失敗，請確認金鑰與檔案完整性。",
     BackupStatus.INVALID_BACKUP: "備份格式或檔名無效；檔名須為單一小寫檔名。",
     BackupStatus.SCOPE_MISMATCH: "備份來源 server／帳號不符，未匯入訊息。",
@@ -61,7 +61,7 @@ class RecoveryDialog:
         frame.grid(row=0, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(6, weight=1)
-        ttk.Label(frame, text="備份僅包含本機歷史信封；恢復不會補回聊天金鑰或自動重送。",
+        ttk.Label(frame, text="備份本機信封及已解鎖的加密副本。恢復不會補回金鑰或自動重送。",
                   wraplength=650).grid(row=0, column=0, sticky="w")
         ttk.Label(frame, text="檔案保存在此客戶端資料區，依 server／帳號分開。", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 12))
         ttk.Label(frame, text="備份檔名（小寫英數、. _ -，不含路徑）").grid(row=2, column=0, sticky="w")

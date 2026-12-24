@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from client.application.auth import AuthService, AuthenticatedResult, AuthenticationRequired, StaleOperationError, UserProfile
 from client.application.context import ApplicationContractError, ContextStamp
+from client.application.archives import ArchiveService
 from client.application.backups import BackupService
 from client.application.directory import DirectoryService
 from client.application.device_initialization import DeviceInitializationService
@@ -75,6 +76,7 @@ class ChatUpdate:
     sessions: tuple
     outbox: tuple[OutboxRow, ...]
     safety: object = None
+    archive_state: str = "locked"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -88,6 +90,7 @@ class MessageContent:
     message_id: str
     status: object
     plaintext: bytes | None
+    expires_at: int | None = None
 
 
 class BrowserApplication:
@@ -106,7 +109,10 @@ class BrowserApplication:
         if device_integrations is not None:
             device_integrations.policy = self._revocation_policy
         self._auth = AuthService(settings, **({"client_factory": client_factory} if client_factory else {}))
-        self._backups = BackupService(self._auth, self._database, settings.data_dir, security_provider=backup_security_provider)
+        self._archives = (ArchiveService(self._auth, device_key_access, self._database, self._revocation_policy)
+                          if device_integrations is not None else None)
+        self._backups = BackupService(self._auth, self._database, settings.data_dir,
+                                      security_provider=backup_security_provider, archive=self._archives)
         self._directory = DirectoryService(self._auth, self._database)
         self._recent = RecentHistoryService(self._auth, self._database)
         self._devices = DeviceInitializationService(self._auth, self._database,
@@ -118,7 +124,7 @@ class BrowserApplication:
             **({"transport_factory": transport_factory} if transport_factory else {}),
             permission_guard=self._revocation_policy.allowed if self._revocation_policy else None,
             stop_root=self._revocation_policy.stop_root if self._revocation_policy else None,
-            runtime_guard_factory=device_integrations.runtime_guard if device_integrations else None,
+            archive=self._archives, runtime_guard_factory=device_integrations.runtime_guard if device_integrations else None,
         )
         self._trust = TrustService(self._auth, self._database, self._directory, device_integrations, self.stop_messaging)
         self._revocations = RevocationService(self._auth, self._database, device_integrations, self._messaging, self._trust)
@@ -166,6 +172,10 @@ class BrowserApplication:
             raise StaleOperationError()
         session = await self._auth.login(username, password)
         self._integration_changed()
+        if self._archives:
+            await self._archives.cleanup()
+            if not self._auth.accepts(session.context.stamp):
+                raise StaleOperationError()
         if self._safety is not None:
             self._safety.invalidate()
         return SessionView(session.context.stamp, session.user.username, self._device_integrations is not None)
@@ -207,6 +217,7 @@ class BrowserApplication:
         if self._device_integrations is not None:
             operations.append(self._device_integrations.close())
             operations.append(self._revocation_policy.close())
+            operations.append(self._archives.close())
         results = await asyncio.gather(*operations, return_exceptions=True)
         if any(isinstance(result, BaseException) for result in results):
             raise ApplicationContractError("Application resources have not finished closing")
@@ -259,6 +270,24 @@ class BrowserApplication:
         if not self._device_keys.configured:
             return await self.device_key_view(origin=session.context.stamp)
         return await self.lock_device_keys(origin=session.context.stamp)
+
+    async def manage_archive(self, *, origin, action, secret=None, confirmed=False):
+        async def operation(context):
+            if context.stamp != origin:
+                raise StaleOperationError()
+            if self._archives is None or action not in ("lock", "create", "read", "enable", "rotate", "revoke"):
+                raise ApplicationContractError("Archive unavailable")
+            if action != "lock":
+                self._safety.require("backup_key")
+            if action not in ("read", "lock") and confirmed is not True:
+                raise ApplicationContractError("Explicit archive confirmation required")
+            self._backups.invalidate_preview()
+            try:
+                return await self._archives.change(origin, action, secret)
+            finally:
+                if self._auth.accepts(origin):
+                    self._backups.invalidate_preview()
+        return await self._auth.run(operation)
 
     async def backup_view(self, *, origin=None):
         return await self._backups.view(origin=origin)
@@ -362,6 +391,7 @@ class BrowserApplication:
                 raise RevocationBlocked()
         if self._safety is not None:
             self._safety.require("initialize")
+            self._archives.lock()
         if self._device_integrations is not None:
             self._device_integrations.retire(keep_context=True)
         self._backups.invalidate()
@@ -460,7 +490,17 @@ class BrowserApplication:
                 await self.stop_messaging()
                 if not self._auth.accepts(origin):
                     raise StaleOperationError()
-        return await self._messaging.local_content(message_id)
+        result = await self._messaging.local_content(message_id)
+        if (self._archives and result.value.status == ContentStatus.MISSING_KEYS
+                and self._safety.view().can_manage_backup_key):
+            saved = await self._archives.read(origin, message_id)
+            if not self._auth.accepts(origin):
+                raise StaleOperationError()
+            if saved is not None and self._safety.view().can_manage_backup_key:
+                kind, text, expires = saved
+                status = ContentStatus.ARCHIVED_SENT if kind == "sent" else ContentStatus.ARCHIVED_RECEIVED
+                return AuthenticatedResult(origin, LocalContent(status, text, expires))
+        return result
 
     async def chat_updates(self):
         """Drain events last, after awaited DB reads and generation checks."""
@@ -490,7 +530,8 @@ class BrowserApplication:
             summaries = tuple(OutboxRow(row.local_id, row.peer_id, row.recipient_device_id, row.session_id,
                                         row.state.value, row.attempt_count, row.server_message_id) for row in rows)
             return ChatUpdate(view, self._messaging.drain_event_batch(), self._messaging.session_snapshots() if connected else (), summaries,
-                              self._safety.view() if self._safety else None)
+                              self._safety.view() if self._safety else None,
+                              self._archives.status(context.stamp) if self._archives else "locked")
         return await self._auth.run(operation)
 
     async def _chat_action(self, operation, *, changes_runtime=False):
@@ -540,7 +581,7 @@ class BrowserApplication:
     async def chat_content(self, message_id):
         async def operation():
             result = await self.local_content(message_id)
-            return MessageContent(message_id, result.value.status, result.value.plaintext)
+            return MessageContent(message_id, result.value.status, result.value.plaintext, result.value.expires_at)
         return await self._chat_action(operation)
 
     async def refresh_recent_history(self, peer_id, *, device_id=None, session_id=None):

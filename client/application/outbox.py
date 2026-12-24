@@ -55,7 +55,9 @@ class SendResult:
 
 class OutboxService:
     def __init__(self, context: ContextStamp, repository: OutboxRepository, messenger, *, is_current,
-                 confirmation_timeout=15, max_unsaved=64, event_sink=None, delivery_guard=None):
+                 confirmation_timeout=15, max_unsaved=64, event_sink=None, delivery_guard=None, archive=None):
+        self._archive = archive
+        self._pending_archive = {}
         if (type(context) is not ContextStamp or context.device_id is None or context.scope != repository.scope
                 or not callable(is_current) or type(confirmation_timeout) not in (int, float)
                 or not math.isfinite(confirmation_timeout) or not 0 < confirmation_timeout <= 300
@@ -80,6 +82,7 @@ class OutboxService:
     def _check(self):
         if not self._guard(self.context):
             self._unsaved.clear()
+            self._pending_archive.clear()
             raise StaleOperationError()
         if self._closed:
             raise ApplicationContractError("Outbox connection owner has been closed")
@@ -134,7 +137,6 @@ class OutboxService:
                 prepared = await self._messenger.prepare_message(
                     session_id=session_id, peer_user_id=peer_user_id, peer_device_id=peer_device_id, plaintext=plaintext,
                 )
-                del plaintext
                 self._check()
                 inspect_prepared(prepared)
                 if (prepared.context, prepared.session_id, prepared.peer_user_id, prepared.peer_device_id) != (
@@ -146,6 +148,13 @@ class OutboxService:
                 return self._result(local_id, SendStatus.NOT_READY)
             except (MessagingBridgeError, ApplicationContractError):
                 return self._result(local_id, SendStatus.PREPARATION_FAILED)
+            ticket = self._archive.prepared(local_id, prepared, plaintext) if self._archive else None
+            del plaintext
+            if ticket is not None:
+                if len(self._pending_archive) >= 64:
+                    self._pending_archive.pop(next(iter(self._pending_archive)))
+                    self._archive.failed = True
+                self._pending_archive[local_id] = ticket
             self._unsaved[local_id] = prepared
             row = await self._save(local_id)
             if row is None:
@@ -250,7 +259,7 @@ class OutboxService:
         return await self._storage(lambda: self._repository.list_items(self.context.device_id))
 
     async def accept_echo(self, frame: FrameReceived):
-        """No crypto call: a DB failure can retry this same Echo independently."""
+        """Confirm independently of live crypto. Only a matching local ticket can seal a history copy."""
         async with self._lock:
             self._check()
             if type(frame) is not FrameReceived or frame.context != self.context:
@@ -262,6 +271,10 @@ class OutboxService:
             self._check()
             if receipt.status in (EchoStatus.CONFIRMED, EchoStatus.DUPLICATE):
                 self._cancel_timer(receipt.local_id)
+                ticket = self._pending_archive.pop(receipt.local_id, None)
+                if ticket is not None and receipt.status == EchoStatus.CONFIRMED:
+                    await self._archive.commit(ticket, local_id=receipt.local_id, echo=frame.raw_frame)
+                    self._check()
             outcome = EchoOutcome(self.context, receipt.status, receipt.local_id,
                                   receipt.server_message_id, receipt.unsigned_created_at)
             if self._echo_sink is not None and receipt.status not in (EchoStatus.INCOMING, EchoStatus.IGNORED, EchoStatus.NOT_MESSAGE):
@@ -289,6 +302,7 @@ class OutboxService:
         if callable(getattr(self._messenger, "clear_message_router", None)):
             self._messenger.clear_message_router(self.route_frame)
         self._unsaved.clear()
+        self._pending_archive.clear()
         timers = tuple(self._timers.values())
         self._timers.clear()
         for timer in timers:

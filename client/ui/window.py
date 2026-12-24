@@ -13,6 +13,7 @@ from client.application.device_initialization import DeviceInitStatus
 from client.application.device_keys import DeviceKeyStatus
 from client.application.directory import DeviceAvailability, PeerStatus
 from client.ui.chat_window import ChatWindowMixin
+from client.ui.archive_window import ArchiveControls
 from client.ui.clipboard import DesktopClipboard
 from client.ui.recovery_window import RecoveryDialog
 from client.ui.device_keys_window import DeviceKeysDialog, LABELS as DEVICE_KEY_LABELS
@@ -70,6 +71,7 @@ class BrowserWindow(ChatWindowMixin):
         self._key_change = None
         self.backup_key_button = ttk.Button(header, text="建立備份金鑰", command=self.change_backup_key, state="disabled")
         self.backup_key_button.grid(row=0, column=4, rowspan=2, padx=(8, 0))
+        self.archive = ArchiveControls(self, header)
         self.body = ttk.Frame(root, padding=(24, 0, 24, 8))
         self.body.grid(row=1, column=0, sticky="nsew")
         self.body.rowconfigure(0, weight=1)
@@ -236,6 +238,9 @@ class BrowserWindow(ChatWindowMixin):
         self.identity.set("離線展示" if self._demo else "尚未登入")
 
     def _clear_workspace(self):
+        self.archive.pending = None
+        self.archive.state = "locked"
+        self.archive.clear()
         self._key_change = None
         self._close_revocation()
         self._close_trust()
@@ -358,6 +363,7 @@ class BrowserWindow(ChatWindowMixin):
             self._load_history(self.next_cursor)
 
     def select_message(self, event=None):
+        self.archive.clear()
         if self.message_tabs.select() != str(self.messages_tab):
             return
         selection = self.history_tree.selection()
@@ -457,6 +463,9 @@ class BrowserWindow(ChatWindowMixin):
         return True
 
     def _reply(self, reply):
+        if reply.channel == "archive_change":
+            self.archive.reply(reply)
+            return
         if reply.channel == "backup_key_change":
             origin = self._key_change
             self._key_change = None

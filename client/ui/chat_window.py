@@ -220,6 +220,8 @@ class ChatWindowMixin:
         self._chat_controls()
 
     def _chat_tick(self):
+        if self.archive.expires is not None and time.time() >= self.archive.expires:
+            self.archive.clear()
         if self.session is not None and not self._chat_poll_pending and time.monotonic() >= self._chat_next_poll:
             self._chat_poll_pending = True
             self._chat_next_poll = time.monotonic() + .35
@@ -245,6 +247,7 @@ class ChatWindowMixin:
         logged = self.session is not None
         formal = logged and self.session.trust_required
         safety = self._safety if formal else None
+        self.archive.refresh(safety)
         usable = not formal or safety is not None and safety.state is SafetyState.CONNECTED
         self.connect_button.configure(state="normal" if logged and "connect" not in self._chat_busy and not self._chat_connected
             and (not formal or safety is not None and safety.can_connect) else "disabled")
@@ -462,6 +465,10 @@ class ChatWindowMixin:
         elif view.status == LifecycleStatus.CONNECTED:
             self._chat_busy.discard("connect")
         self._safety = getattr(update, "safety", None)
+        if self.archive.pending is None:
+            self.archive.state = getattr(update, "archive_state", "locked")
+            if self.archive.state == "locked":
+                self.archive.clear()
         self._chat_connected = view.status == LifecycleStatus.CONNECTED and (not self.session.trust_required or
             self._safety is not None and self._safety.state is SafetyState.CONNECTED)
         self.connection_status.set(SAFETY_LABELS[self._safety.state] if self._safety is not None and
@@ -589,6 +596,14 @@ class ChatWindowMixin:
                 if content.status == ContentStatus.AVAILABLE and content.plaintext is not None:
                     self.chat.remember(content.message_id, content.plaintext.decode("utf-8", errors="replace"))
                     self.details.set("已驗證的本次記憶體內容\n" + self.chat.text[content.message_id])
+                elif (content.status in (ContentStatus.ARCHIVED_RECEIVED, ContentStatus.ARCHIVED_SENT)
+                      and content.plaintext is not None and content.expires_at > time.time()
+                      and self.archive.pending is None and self.archive.state in ("enabled", "read_only", "failed")
+                      and self._safety and self._safety.can_manage_backup_key):
+                    label = ("本機送出紀錄，未確認對方已讀" if content.status == ContentStatus.ARCHIVED_SENT
+                             else "接收時已驗證")
+                    self.archive.expires = content.expires_at
+                    self.details.set(f"本機加密副本（{label}）\n" + content.plaintext.decode("utf-8", errors="replace"))
                 else:
                     labels = {ContentStatus.REVOKED: "裝置已撤銷，內容無法顯示。", ContentStatus.NOT_FOUND: "找不到本機訊息。",
                               ContentStatus.UNSUPPORTED: "舊版或未支援格式，內容未顯示。"}

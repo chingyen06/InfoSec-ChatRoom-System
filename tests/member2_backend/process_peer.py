@@ -44,6 +44,9 @@ async def main():
             return {"pid": os.getpid(), "device": context.device_id, "user": context.scope.account_id,
                     "trust": (await app.trust_view(origin=context)).value.status}
         context = app._auth.current_session.context.stamp
+        if op == "archive":
+            return (await app.manage_archive(origin=context, action=request["action"],
+                secret=bytes.fromhex(request["password"]), confirmed=True)).value
         if op == "provision_backup":
             return (await app.change_backup_key(origin=context, confirmed=True)).value.status
         if op == "backup":

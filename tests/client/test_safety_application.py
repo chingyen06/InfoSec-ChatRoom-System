@@ -84,6 +84,24 @@ class SafetyApplicationTests(unittest.IsolatedAsyncioTestCase):
         await self.connected()
         self.assertEqual((await self.safety()).state, SafetyState.CONNECTED)
 
+    async def test_archive_consent_device_lock_and_preview_invalidation(self):
+        await self.ready()
+        secret = uuid4().bytes
+        args = dict(origin=self.context, action="create", secret=secret)
+        with self.assertRaises(ApplicationContractError):
+            await self.app.manage_archive(**args)
+        self.assertFalse(list(self.root.rglob("archive.v1")))
+        await self.app.change_backup_key(origin=self.context, confirmed=True)
+        await self.app.create_backup("prior.enc")
+        preview = (await self.app.preview_restore("prior.enc")).value
+        self.assertEqual((await self.app.manage_archive(**args, confirmed=True)).value, "enabled")
+        self.assertEqual((await self.app.restore_backup("prior.enc", preview.preview_id)).value.status,
+                         "preview_required")
+        self.assertEqual((await self.app.chat_updates()).value.archive_state, "enabled")
+        await self.app.lock_device_keys(origin=self.context)
+        self.assertEqual((await self.app.chat_updates()).value.archive_state, "locked")
+        self.assertIsNone(self.app._archives.repository(self.context))
+
     async def test_explicit_rotation_keeps_old_backups_and_invalidates_preview(self):
         await self.ready()
         with self.assertRaises(ApplicationContractError):

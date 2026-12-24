@@ -166,7 +166,8 @@ class BackupService:
     def configured(self):
         return self._security is not None and (not self._managed or self._ready is not None)
 
-    def __init__(self, auth, database, data_dir, *, security_provider=None):
+    def __init__(self, auth, database, data_dir, *, security_provider=None, archive=None):
+        self._archive = archive
         self._auth, self._database, self._data_dir = auth, database, data_dir
         self._security = security_provider
         self._managed = callable(getattr(security_provider, "provision", None))
@@ -175,9 +176,12 @@ class BackupService:
         self._epoch, self._preview = 0, None
         self._unsubscribe = auth.subscribe_invalidation(self.invalidate)
 
-    def invalidate(self):
+    def invalidate_preview(self):
         self._epoch += 1
         self._preview = None
+
+    def invalidate(self):
+        self.invalidate_preview()
         self._ready = None
 
     async def discover(self, context):
@@ -309,7 +313,9 @@ class BackupService:
                             return BackupOutcome(BackupStatus.PREVIEW_REQUIRED, ref), None
                         guard()
                         storage = _GuardedStorage(LocalFileBackupStorage(root, commit_guard=guard), guard)
-                        repository = RecoveryRepositoryAdapter(self._database, context.scope, transaction_guard=guard)
+                        archive = self._archive.repository(context.stamp) if self._managed and self._archive else None
+                        repository = RecoveryRepositoryAdapter(self._database, context.scope,
+                                                               transaction_guard=guard, archive=archive)
                         account = AccountContext(uuid.UUID(context.scope.account_id), context.device_id)
                         provider = _GuardedKeys(keys, account.account_id, guard)
                         if action == "create":

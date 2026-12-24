@@ -6,8 +6,8 @@ establish their source server and are rejected. The caller must authenticate
 the backup/source; the embedded server label is a consistency check, not proof.
 
 Use synchronously off the UI thread. Accounts must already be initialized by
-P2. Imports archive envelopes only: no keys, replay state, read receipts, Outbox
-or network work. Existing local verification/decryption state is retained.
+P2. Imports include original envelopes and optional authenticated archive copies.
+No keys, replay state, read receipts, Outbox or network work. Existing local verification/decryption state is retained.
 
 Do not wire the current P4 SyncManager yet (C04): its extension reconciliation
 can replace a security-field difference before this repository sees the input.
@@ -23,7 +23,10 @@ import uuid
 from client.domain.context import AccountScope, AccountScopeError as P2ScopeError
 from client.domain.messages import EnvelopeValidationError, MessageEnvelope
 from client.recovery.errors import AccountScopeError, RepositoryTransactionError, ValidationError
-from client.recovery.errors import MessageConflictError
+from client.recovery.archive import attach_archive, split_archive
+from client.recovery.errors import BackupCryptoError, BackupKeyError, MessageConflictError
+from client.device.archive_keys import ArchiveError
+from client.storage.archives import ArchiveRepository
 from client.recovery.models import BatchImportResult, MessageConflict, MessageRecord, SyncCheckpoint
 from client.recovery.models import format_timestamp_utc, normalize_uuid
 from client.storage.database import LocalDatabase
@@ -59,10 +62,13 @@ class RecoveryRepositoryAdapter:
     database: LocalDatabase
     scope: AccountScope
     transaction_guard: Callable[[], None] | None = None
+    archive: ArchiveRepository | None = None
 
     def __post_init__(self):
         if not isinstance(self.database, LocalDatabase) or type(self.scope) is not AccountScope:
             raise ValidationError("Recovery repository requires a P2 database and fixed account scope")
+        if self.archive is not None and (self.archive.scope != self.scope or self.archive.database is not self.database):
+            raise AccountScopeError("Archive scope mismatch")
         if self.transaction_guard is not None and not callable(self.transaction_guard):
             raise ValidationError("Recovery transaction guard must be callable")
 
@@ -133,6 +139,10 @@ class RecoveryRepositoryAdapter:
                     yield connection
                     if self.transaction_guard is not None:
                         self.transaction_guard()
+                    if self.archive is not None:
+                        self.archive.grant.check()
+        except ArchiveError:
+            raise BackupCryptoError("Archive authentication failed") from None
         except (sqlite3.Error, LocalDatabaseError):
             raise RepositoryTransactionError("P2 recovery repository transaction failed") from None
 
@@ -155,6 +165,9 @@ class RecoveryRepositoryAdapter:
                 "SELECT message_id,raw_json FROM envelopes WHERE server_url=? AND account_id=? "
                 "ORDER BY created_at_us,message_id", (self.scope.server_url, self.scope.account_id),
             )]
+            if self.archive is not None:
+                result = [attach_archive(item, self.archive.export(connection, self.decode_message(item)))
+                          for item in result]
         return sorted(result, key=lambda item: (item.created_at, str(item.id)))
 
     def get_messages_by_ids(self, owner_id, message_ids):
@@ -198,8 +211,14 @@ class RecoveryRepositoryAdapter:
         except TypeError:
             raise ValidationError("Recovery messages must be an iterable of MessageRecord values") from None
         unique, conflicts, batch_duplicates = {}, [], 0
+        copies = {}
         for record in records:
+            record, blob = split_archive(record)
             envelope = self.decode_message(record)
+            if copies.setdefault(envelope.id, blob) != blob:
+                raise ValidationError("Conflicting archive copies")
+            if blob is not None and self.archive is None:
+                raise BackupKeyError("Archive unlock required")
             previous = unique.get(envelope.id)
             if previous is None:
                 unique[envelope.id] = envelope
@@ -238,6 +257,9 @@ class RecoveryRepositoryAdapter:
                         (self.scope.server_url, self.scope.account_id, checkpoint.source_name, checkpoint.cursor,
                          format_timestamp_utc(checkpoint.updated_at), int(checkpoint.is_complete_history)),
                     )
+            for identifier, blob in copies.items():
+                if blob is not None:
+                    self.archive.import_record(connection, unique[identifier], blob, dry_run=dry_run)
         return BatchImportResult(len(unique) - len(existing), batch_duplicates + len(existing), dry_run=dry_run)
 
     def get_sync_checkpoint(self, owner_id, source_name):

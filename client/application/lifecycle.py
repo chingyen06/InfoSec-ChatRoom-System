@@ -49,6 +49,8 @@ class LifecycleStatus(StrEnum):
 
 
 class ContentStatus(StrEnum):
+    ARCHIVED_RECEIVED = "archived_received"
+    ARCHIVED_SENT = "archived_sent"
     AVAILABLE = "available"
     MISSING_KEYS = "missing_keys"
     NOT_FOUND = "not_found"
@@ -66,6 +68,7 @@ class LifecycleView:
 class LocalContent:
     status: ContentStatus
     plaintext: bytes | None = None
+    expires_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -151,7 +154,8 @@ class _Run:
 class MessagingLifecycle:
     def __init__(self, auth, database, directory, *, identity_provider=None, security_provider=None,
                  transport_factory=WebSocketTransport, cleanup_interval=30, permission_guard=None, stop_root=None,
-                 runtime_guard_factory=None):
+                 runtime_guard_factory=None, archive=None):
+        self._archive = archive
         if type(cleanup_interval) not in (int, float) or not math.isfinite(cleanup_interval) or not 0 < cleanup_interval <= 300:
             raise ApplicationContractError("Messaging maintenance interval must be positive and bounded")
         self._auth, self._database, self._directory = auth, database, directory
@@ -293,13 +297,13 @@ class MessagingLifecycle:
                 run.handshake = HandshakeService(login, identity, directory=self._directory, transport=transport,
                                                  security_provider=self._security, is_current=run.accepts, event_sink=run)
                 run.outbox = OutboxService(run.context, OutboxRepository(self._database, login.scope, self._stop_root), run.handshake,
-                                          is_current=run.accepts, event_sink=run,
+                                          is_current=run.accepts, event_sink=run, archive=self._archive,
                                           delivery_guard=lambda context, user, device, replay=False: (
                                               (user, device) not in run.denied_peers and
                                               (self._permission_guard is None or self._permission_guard(
                                                   context, user, device, replay=replay))))
                 run.receiving = ReceiveService(run.context, ReceiveRepository(self._database, login.scope), run.handshake,
-                                               is_current=run.accepts, event_sink=run)
+                                               is_current=run.accepts, event_sink=run, archive=self._archive)
                 await self._invoke(run, run.outbox.recover_interrupted)
                 await self._invoke(run, run.receiving.recover_interrupted)
                 await self._invoke(run, run.handshake.connect)
