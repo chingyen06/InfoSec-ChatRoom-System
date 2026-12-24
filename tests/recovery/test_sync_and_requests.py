@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,49 @@ def test_sync_multipage_overlapping_pages_interrupt_and_resume(
         assert res.is_complete_history is True
         assert source.calls == [None, "c1", "c1"]
         assert [m.id for m in repo.snapshot_messages(alice_account.account_id)] == [m1.id, m2.id, m3.id]
+
+
+@pytest.mark.parametrize(
+    ("local", "remote"),
+    [
+        ({"version": 2}, {}),
+        ({}, {"version": 2}),
+        ({"signature": None}, {}),
+        ({"sequence": 1}, {"sequence": True}),
+        ({"version": 2}, {"version": 2.0}),
+        ({"signature": "old", "label": "a"}, {"signature": "new", "label": "b"}),
+    ],
+)
+def test_protected_extension_conflict_keeps_previous_page_and_cursor(
+    alice_account: AccountContext, bob_id: uuid.UUID, local: dict, remote: dict,
+) -> None:
+    owner = alice_account.account_id
+    original = make_message(sender_id=owner, recipient_id=bob_id, extensions=local)
+    incoming = replace(original, extensions=remote)
+    other = make_message(sender_id=owner, recipient_id=bob_id, offset_seconds=1)
+    source = FakeRemoteMessageSource({
+        None: RemoteMessagePage((original,), "c1", True),
+        "c1": RemoteMessagePage((other, incoming), "c2", False),
+    })
+    with SQLiteMessageRepository() as repo:
+        with pytest.raises(MessageConflictError) as error:
+            SyncManager(repo, source).sync(alice_account)
+        assert error.value.conflicts[0].message_id == original.id
+        assert repo.snapshot_messages(owner) == [original]
+        assert repo.get_sync_checkpoint(owner, source.source_name).cursor == "c1"
+
+
+def test_v2_optional_metadata_drift_preserves_local_copy(alice_account: AccountContext, bob_id: uuid.UUID) -> None:
+    owner = alice_account.account_id
+    original = make_message(sender_id=owner, recipient_id=bob_id, extensions={"version": 2, "sequence": 1})
+    incoming = replace(original, extensions={**original.extensions, "label": "new"})
+    source = FakeRemoteMessageSource({None: RemoteMessagePage((incoming,), "c1", False)})
+    with SQLiteMessageRepository() as repo:
+        repo.save_messages(owner, [original])
+        result = SyncManager(repo, source).sync(alice_account)
+        assert result.extensions_divergent == (original.id,)
+        assert result.final_cursor == "c1"
+        assert repo.snapshot_messages(owner) == [original]
 
 
 def test_sync_does_not_advance_checkpoint_on_db_error_or_conflict(

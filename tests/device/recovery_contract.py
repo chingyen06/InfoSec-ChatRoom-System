@@ -12,6 +12,8 @@ from uuid import uuid4
 import pytest
 
 from client.crypto.serialization import decode_base64, encode_base64
+from client.domain.context import AccountScope
+from client.integrations.recovery_repository import RecoveryRepositoryAdapter
 from client.protocol import SecureMessageEnvelope
 from client.recovery.adapters.aesgcm_cipher import InMemoryDemoKeyProvider
 from client.recovery.adapters.local_storage import LocalFileBackupStorage
@@ -21,6 +23,8 @@ from client.recovery.errors import BackupKeyError, MessageConflictError
 from client.recovery.models import AccountContext, MessageRecord, RemoteMessagePage
 from client.recovery.recovery import RecoveryManager
 from client.recovery.sync import SyncManager
+from client.storage.database import LocalDatabase
+from client.storage.messages import MessageRepository
 from tests.protocol.test_messaging_adapter import Endpoint, connect
 
 
@@ -104,3 +108,21 @@ def test_sync_rejects_authenticated_field_conflicts(packets, field):
         else:
             checkpoint = repository.get_sync_checkpoint(account.account_id, page.source_name)
             pytest.fail(f"Accepted conflicting {field}, checkpoint advanced: {checkpoint is not None}")
+
+
+def test_sync_preserves_nested_signature_conflict_for_p2_adapter(packets, vault_root):
+    original, other = packets
+    scope = AccountScope("https://chat.test", original["recipient_id"])
+    account = AccountContext(scope.account_id, original["recipient_device_id"])
+    database = LocalDatabase(vault_root / "sync.sqlite3")
+    MessageRepository(database, scope).save_account("recipient")
+    repository = RecoveryRepositoryAdapter(database, scope)
+    record = repository.encode_message(original)
+    repository.import_messages_atomic(account.account_id, [record])
+    changed = repository.encode_message(dict(original, signature=other["signature"]))
+    page = Page(repository.encode_message(other), changed)
+    with pytest.raises(MessageConflictError) as error:
+        SyncManager(repository, page).sync(account)
+    assert "signature" in error.value.conflicts[0].differing_fields
+    assert repository.snapshot_messages(account.account_id) == [record]
+    assert repository.get_sync_checkpoint(account.account_id, page.source_name) is None
