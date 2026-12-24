@@ -49,6 +49,7 @@ class SafetyView:
     can_stop: bool = False
     can_manage_keys: bool = True
     can_backup: bool = False
+    can_manage_backup_key: bool = False
 
 
 class SafetyService:
@@ -135,6 +136,7 @@ class SafetyService:
         return SafetyView(state, self.revision, life.runtime_id, status.value if status else None,
             can_initialize=initialize, can_connect=state is SafetyState.READY,
             can_stop=life.runtime_id is not None or state is SafetyState.CLOSE_FAILED,
+            can_manage_backup_key=usable and context.device_id is not None,
             can_backup=usable and context.device_id is not None and self.backups.configured)
 
     async def refresh(self, *, acknowledge=False, origin=None):
@@ -172,6 +174,7 @@ class SafetyService:
     def require(self, action):
         current = self.view()
         allowed = {"initialize": current.can_initialize, "connect": current.can_connect,
+                   "backup_key": current.can_manage_backup_key,
                    "messaging": current.state is SafetyState.CONNECTED, "backup": current.can_backup}.get(action, False)
         if not allowed:
             raise SafetyBlocked(current.state)

@@ -12,6 +12,7 @@ from client.application.storage_work import StorageWork
 from client.integrations.recovery_repository import RecoveryRepositoryAdapter
 from client.recovery.adapters.local_storage import LocalFileBackupStorage, validate_backup_ref
 from client.recovery.backup import BackupManager
+from client.recovery.interfaces import backup_scope
 from client.recovery.errors import (
     AccountScopeError, BackupCryptoError, BackupFormatError, BackupKeyError, BackupLimitError,
     BackupStorageError, MessageConflictError, RepositoryTransactionError, ValidationError,
@@ -23,6 +24,8 @@ from client.storage.migrations import LocalDatabaseError
 
 
 class BackupStatus(StrEnum):
+    KEY_CREATED = "key_created"
+    KEY_ROTATED = "key_rotated"
     READY = "ready"
     NOT_CONFIGURED = "not_configured"
     DEVICE_REQUIRED = "device_required"
@@ -93,6 +96,13 @@ class _GuardedKeys:
     def __init__(self, provider, owner, guard):
         self._provider, self._owner, self._guard = provider, owner, guard
 
+    def backup_scope(self, account, *, restore):
+        self._guard()
+        return backup_scope(self._provider, account, restore=restore)
+
+    def check_current(self):
+        self._guard()
+
     def get_active_key_id(self, owner):
         self._guard()
         if owner != self._owner:
@@ -154,11 +164,13 @@ class _BackupInput:
 class BackupService:
     @property
     def configured(self):
-        return self._security is not None
+        return self._security is not None and (not self._managed or self._ready is not None)
 
     def __init__(self, auth, database, data_dir, *, security_provider=None):
         self._auth, self._database, self._data_dir = auth, database, data_dir
         self._security = security_provider
+        self._managed = callable(getattr(security_provider, "provision", None))
+        self._ready = None
         self._storage, self._lock = StorageWork(), asyncio.Lock()
         self._epoch, self._preview = 0, None
         self._unsubscribe = auth.subscribe_invalidation(self.invalidate)
@@ -166,6 +178,55 @@ class BackupService:
     def invalidate(self):
         self._epoch += 1
         self._preview = None
+        self._ready = None
+
+    async def discover(self, context):
+        if not self._managed:
+            return
+        epoch = self._epoch
+        keys = await self._security.backup_keys(context)
+        if epoch != self._epoch or not self._auth.accepts(context):
+            raise StaleOperationError()
+        self._ready = context if keys is not None else None
+
+    async def change_key(self, origin, *, rotate):
+        async def operation(context):
+            async with self._lock:
+                if origin != context.stamp or not self._auth.accepts(origin):
+                    raise StaleOperationError()
+                if not self._managed or context.device_id is None:
+                    return BackupOutcome(BackupStatus.NOT_CONFIGURED)
+                self._preview = None
+                epoch = self._epoch
+
+                def guard():
+                    if epoch != self._epoch or not self._auth.accepts(origin):
+                        raise StaleOperationError()
+
+                try:
+                    status = await self._storage.run(lambda: DeviceRepository(
+                        self._database, context.scope).get_status(context.device_id))
+                    guard()
+                    if status != "active":
+                        return BackupOutcome(BackupStatus.DEVICE_REQUIRED)
+                    if rotate:
+                        keys = await self._security.backup_keys(origin)
+                        if keys is None:
+                            return BackupOutcome(BackupStatus.KEY_UNAVAILABLE)
+                        active = await self._storage.run(lambda: keys.get_active_key_id(uuid.UUID(context.scope.account_id)))
+                        guard()
+                        await self._security.rotate(origin, active)
+                    else:
+                        await self._security.provision(origin)
+                except (asyncio.CancelledError, StaleOperationError):
+                    raise
+                except Exception:
+                    guard()
+                    return BackupOutcome(BackupStatus.KEY_UNAVAILABLE)
+                guard()
+                self._ready = origin
+                return BackupOutcome(BackupStatus.KEY_ROTATED if rotate else BackupStatus.KEY_CREATED)
+        return await self._auth.run(operation)
 
     async def view(self, *, origin=None):
         return await self._run("view", origin=origin)
@@ -183,10 +244,13 @@ class BackupService:
         epoch = self._epoch
         async def operation(context):
             cancelled = threading.Event()
+            check_keys = None
             def guard():
                 if (cancelled.is_set() or epoch != self._epoch or not self._auth.accepts(context.stamp)
                         or (origin is not None and origin != context.stamp)):
                     raise StaleOperationError()
+                if check_keys is not None:
+                    check_keys()
             try:
                 async with self._lock:
                     await self._storage.drain()
@@ -195,12 +259,15 @@ class BackupService:
                         preview, self._preview = self._preview, None
                     else:
                         preview = None
-                    if self._security is None:
+                    if self._security is None or self._managed and self._ready != context.stamp:
                         return BackupOutcome(BackupStatus.NOT_CONFIGURED)
                     if context.device_id is None:
                         return BackupOutcome(BackupStatus.DEVICE_REQUIRED)
                     try:
-                        keys = await self._security.backup_keys(context.stamp)
+                        if self._managed and action in ("preview", "restore"):
+                            keys = await self._security.restore_keys(context.stamp)
+                        else:
+                            keys = await self._security.backup_keys(context.stamp)
                     except (asyncio.CancelledError, StaleOperationError):
                         raise
                     except Exception:
@@ -208,7 +275,9 @@ class BackupService:
                         return BackupOutcome(BackupStatus.PROVIDER_FAILED)
                     guard()
                     if keys is None:
-                        return BackupOutcome(BackupStatus.NOT_CONFIGURED)
+                        return BackupOutcome(BackupStatus.KEY_UNAVAILABLE if self._managed else BackupStatus.NOT_CONFIGURED)
+                    if self._managed:
+                        check_keys = keys.check_current
                     if any(not callable(getattr(keys, method, None)) for method in ("get_backup_key", "get_active_key_id")):
                         return BackupOutcome(BackupStatus.PROVIDER_FAILED)
                     def work():
@@ -239,7 +308,7 @@ class BackupService:
                                                    or preview_id != preview[4]):
                             return BackupOutcome(BackupStatus.PREVIEW_REQUIRED, ref), None
                         guard()
-                        storage = _GuardedStorage(LocalFileBackupStorage(root), guard)
+                        storage = _GuardedStorage(LocalFileBackupStorage(root, commit_guard=guard), guard)
                         repository = RecoveryRepositoryAdapter(self._database, context.scope, transaction_guard=guard)
                         account = AccountContext(uuid.UUID(context.scope.account_id), context.device_id)
                         provider = _GuardedKeys(keys, account.account_id, guard)
@@ -262,8 +331,10 @@ class BackupService:
                     except (asyncio.CancelledError, StaleOperationError):
                         raise
                     except Exception as error:
+                        check_keys = None
                         guard()
                         return _failure(error)
+                    check_keys = None
                     guard()
                     if outcome.status == BackupStatus.PREVIEW_READY:
                         token = str(uuid.uuid4())

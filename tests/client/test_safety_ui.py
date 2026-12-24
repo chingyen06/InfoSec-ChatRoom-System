@@ -94,6 +94,26 @@ class SafetyUiTests(unittest.TestCase):
         self.assertFalse(w.connect_button.instate(("disabled",)))
         self.assertTrue(w.backup_button.instate(("disabled",)))
 
+    def test_backup_key_requires_confirmation_and_enables_ciphertext_backup(self):
+        w = self.window
+        self.assertTrue(w.backup_key_button.instate(("disabled",)))
+        self.ready()
+        with patch("client.ui.window.messagebox.askokcancel", return_value=False):
+            w.backup_key_button.invoke()
+        self.assertIsNone(w._key_change)
+        self.assertTrue(w.backup_button.instate(("disabled",)))
+        with patch("client.ui.window.messagebox.askokcancel", return_value=True):
+            w.backup_key_button.invoke()
+        self.pump(lambda: not w.backup_button.instate(("disabled",)))
+        self.assertEqual(w.backup_key_button.cget("text"), "輪替備份金鑰")
+        w.backup_button.invoke()
+        self.pump(lambda: w._recovery_dialog is not None and w._recovery_dialog.ready)
+        dialog = w._recovery_dialog
+        dialog.backup_button.invoke()
+        self.pump(lambda: not dialog.busy)
+        self.assertIn("加密備份已建立", dialog.result.get())
+        self.assertNotIn(SECRET.decode(), dialog.result.get())
+
     def test_authentication_failure_requires_explicit_recheck_and_stop_closes_original_runtime(self):
         self.ready()
         w, sockets = self.window, []

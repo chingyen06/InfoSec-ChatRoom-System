@@ -16,3 +16,13 @@ from client.recovery.interfaces import BackupKeyProvider
 
 class BackupSecurityProvider(Protocol):
     async def backup_keys(self, context: ContextStamp) -> BackupKeyProvider | None: ...
+
+
+class ManagedBackupSecurityProvider(BackupSecurityProvider, Protocol):
+    """Separate explicit provisioning and rotation from read-only recovery."""
+
+    async def restore_keys(self, context: ContextStamp) -> BackupKeyProvider | None: ...
+
+    async def provision(self, context: ContextStamp) -> str: ...
+
+    async def rotate(self, context: ContextStamp, active_id: str) -> str: ...

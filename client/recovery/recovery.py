@@ -28,9 +28,10 @@ from client.recovery.interfaces import (
     BackupStorage,
     MessageRepository,
     RecoveryAuthorizer,
+    backup_scope,
 )
 from client.recovery.models import (
-    BACKUP_FORMAT_VERSION,
+    SCOPED_BACKUP_VERSION,
     KEY_LENGTH,
     AccountContext,
     AuthorizationDecision,
@@ -42,6 +43,7 @@ from client.recovery.models import (
     RecoveryRequestStatus,
     RecoveryResult,
     RecoveryStatus,
+    canonical_json_bytes,
     normalize_timestamp,
     normalize_uuid,
     utcnow,
@@ -138,6 +140,9 @@ class RecoveryManager:
             )
 
         # 3. Fetch key for key_id.
+        scope_id = backup_scope(self._key_provider, account, restore=True)
+        if scope_id != envelope.header.scope_id:
+            raise AccountScopeError("Backup scope mismatch")
         key = self._key_provider.get_backup_key(account.account_id, envelope.header.key_id)
         if not isinstance(key, bytes) or len(key) != KEY_LENGTH:
             raise BackupKeyError(f"Backup key must be exactly {KEY_LENGTH} bytes")
@@ -154,6 +159,8 @@ class RecoveryManager:
         messages = self._parse_and_validate_payload(plaintext, envelope, account.account_id)
 
         # 6. Check duplicates/conflicts and import atomically in a single transaction.
+        if scope_id is not None:
+            self._key_provider.check_current()
         batch_result = self._repository.import_messages_atomic(
             account.account_id,
             messages,
@@ -191,16 +198,19 @@ class RecoveryManager:
         if not isinstance(payload, dict):
             raise BackupFormatError("Decrypted backup payload must be a JSON object")
         keys = set(payload.keys())
-        if keys != _PAYLOAD_KEYS:
-            missing = sorted(_PAYLOAD_KEYS - keys)
-            extra = sorted(keys - _PAYLOAD_KEYS)
+        scoped = envelope.header.format_version == SCOPED_BACKUP_VERSION
+        expected = _PAYLOAD_KEYS | {"scope_id"} if scoped else _PAYLOAD_KEYS
+        if keys != expected:
+            missing = sorted(expected - keys)
+            extra = sorted(keys - expected)
             raise BackupFormatError(
                 f"Decrypted payload fields mismatch (missing={missing}, extra={extra})"
             )
 
+        if scoped and (payload["scope_id"] != envelope.header.scope_id or canonical_json_bytes(payload) != plaintext):
+            raise BackupFormatError("Invalid scoped payload")
         if (
             type(payload["format_version"]) is not int
-            or payload["format_version"] != BACKUP_FORMAT_VERSION
             or payload["format_version"] != envelope.header.format_version
         ):
             raise BackupFormatError("Payload format_version does not match envelope header")

@@ -252,9 +252,12 @@ class ChatWindowMixin:
         self.stop_button.configure(state="normal" if logged and stopping else "disabled")
         self.stop_button.configure(text="重試清理" if safety and safety.state is SafetyState.CLOSE_FAILED else "停止連線")
         self.safety_refresh_button.configure(state="normal" if formal and "security" not in self._chat_busy else "disabled")
+        self.backup_key_button.configure(
+            state="normal" if safety and safety.can_manage_backup_key and self._key_change is None else "disabled",
+            text="輪替備份金鑰" if safety and safety.can_backup else "建立備份金鑰")
         if formal:
             self.initialize_button.configure(state="normal" if safety and safety.can_initialize else "disabled")
-            self.backup_button.configure(state="normal" if safety and safety.can_backup else "disabled",
+            self.backup_button.configure(state="normal" if safety and safety.can_backup and self._key_change is None else "disabled",
                                          text="備份／恢復" if safety and safety.can_backup else "備份／恢復（未就緒）")
         self.peer_trust_button.configure(state="normal" if target else "disabled")
         self.handshake_button.configure(state="normal" if usable and self._chat_connected and trusted and "handshake" not in self._chat_busy else "disabled")

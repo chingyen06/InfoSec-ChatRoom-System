@@ -19,9 +19,11 @@ from client.recovery.interfaces import (
     BackupKeyProvider,
     BackupStorage,
     MessageRepository,
+    backup_scope,
 )
 from client.recovery.models import (
     BACKUP_FORMAT_VERSION,
+    SCOPED_BACKUP_VERSION,
     KEY_LENGTH,
     AccountContext,
     BackupConfig,
@@ -63,6 +65,8 @@ class BackupManager:
         key_id: str | None = None,
     ) -> BackupResult:
         """Export an encrypted, integrity-protected backup of account's local messages."""
+        scope_id = backup_scope(self._key_provider, account, restore=False)
+        version = SCOPED_BACKUP_VERSION if scope_id is not None else BACKUP_FORMAT_VERSION
         chosen_key_id = (
             key_id.strip()
             if isinstance(key_id, str) and key_id.strip()
@@ -101,7 +105,8 @@ class BackupManager:
         created_at = utcnow()
         backup_id = uuid.uuid4()
         header = BackupHeader(
-            format_version=BACKUP_FORMAT_VERSION,
+            format_version=version,
+            scope_id=scope_id,
             algorithm=self._cipher.algorithm,
             backup_id=backup_id,
             owner_id=account.account_id,
@@ -111,7 +116,8 @@ class BackupManager:
 
         # Keep decrypted snapshot strictly in memory; only ciphertext reaches storage.
         payload_obj = {
-            "format_version": BACKUP_FORMAT_VERSION,
+            "format_version": version,
+            **({"scope_id": scope_id} if scope_id is not None else {}),
             "backup_id": str(backup_id),
             "owner_id": str(account.account_id),
             "created_at": format_timestamp_utc(created_at),
@@ -132,6 +138,8 @@ class BackupManager:
                 f"Encrypted backup size {len(envelope_bytes)} bytes exceeds max_backup_bytes ({self._config.max_backup_bytes})"
             )
 
+        if scope_id is not None:
+            self._key_provider.check_current()
         stored_ref = self._storage.write_atomic(backup_ref, envelope_bytes)
         return BackupResult(
             backup_id=backup_id,

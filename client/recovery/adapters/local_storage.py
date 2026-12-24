@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from client.recovery.errors import BackupLimitError, BackupStorageError
@@ -65,7 +66,8 @@ def validate_backup_ref(backup_ref: object) -> str:
 class LocalFileBackupStorage:
     """Stores encrypted backup envelopes safely as flat files under a fixed root directory."""
 
-    def __init__(self, base_dir: Path | str) -> None:
+    def __init__(self, base_dir: Path | str, *, commit_guard: Callable[[], None] | None = None) -> None:
+        self._commit_guard = commit_guard
         try:
             self._base_dir = Path(base_dir).resolve()
             self._base_dir.mkdir(parents=True, exist_ok=True)
@@ -117,6 +119,8 @@ class LocalFileBackupStorage:
                 handle.write(bytes(data))
                 handle.flush()
                 os.fsync(handle.fileno())
+            if self._commit_guard is not None:
+                self._commit_guard()
             self._replace_file(temp_path, target)
             temp_path = None
         except BackupStorageError:

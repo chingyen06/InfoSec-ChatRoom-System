@@ -4,9 +4,14 @@ import asyncio
 import json
 import secrets
 import sys
+from contextlib import closing
 from uuid import uuid4
 
+from client.domain.context import AccountScope
+from client.storage.database import DATABASE_FILENAME, LocalDatabase
+from client.storage.messages import MessageRepository
 from tests.device.backend_auth import run_backend
+from tests.protocol.test_messaging_adapter import Endpoint, connect
 
 
 class PeerProcess:
@@ -128,6 +133,55 @@ async def exercise(endpoint, server_id, root):
 
 def test_two_client_processes_restart_reauthenticates_and_keeps_history_ciphertext(tmp_path):
     run_backend(tmp_path, exercise)
+
+
+async def backup_restart(endpoint, server_id, root):
+    options = {"url": f"http://{endpoint}", "server_id": server_id, "root": str(root),
+               "username": "u" + uuid4().hex[:12], "password": secrets.token_hex(16),
+               "secret": secrets.token_hex(32)}
+    first = await PeerProcess.start()
+    try:
+        original = await first.request("boot", **options, create=True)
+        scope = AccountScope(options["url"], original["user"])
+        database = LocalDatabase(root / DATABASE_FILENAME)
+        repository = MessageRepository(database, scope)
+        keys = {}
+        sender, recipient = Endpoint(keys), Endpoint(keys, user=original["user"])
+        try:
+            raw = sender.send(recipient, sid=connect(sender, recipient))
+            assert recipient.api.receive_frame(raw).plaintext == b"private-text"
+            envelope = repository.save_message(dict(json.loads(raw)["data"], created_at="2026-12-19T00:00:00Z"))
+        finally:
+            sender.api.close()
+            recipient.api.close()
+        assert await first.request("backup") == "not_configured"
+        assert await first.request("provision_backup") == "key_created"
+        assert await first.request("backup") == "backed_up"
+    finally:
+        await first.close()
+
+    with closing(database.connect()) as db, db:
+        db.execute("DELETE FROM envelopes WHERE message_id=?", (envelope.id,))
+    assert repository.get_message(envelope.id) is None
+    second = await PeerProcess.start()
+    try:
+        current = await second.request("boot", **options, create=False)
+        assert current["pid"] != original["pid"] and current["device"] == original["device"]
+        view = await second.request("preview")
+        assert view["status"] == "preview_ready" and view["inserted"] == 1 and view["preview"]
+        assert repository.get_message(envelope.id) is None
+        result = await second.request("restore", preview=view["preview"])
+        assert result == {"status": "restored", "inserted": 1}
+        assert repository.get_message(envelope.id).to_message_out() == envelope.to_message_out()
+        assert await second.request("sessions") == []
+        with closing(database.connect()) as db:
+            assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+    finally:
+        await second.close()
+
+
+def test_formal_same_device_backup_survives_process_restart(tmp_path):
+    run_backend(tmp_path, backup_restart)
 
 
 async def revoked_restart(endpoint, server_id, root):

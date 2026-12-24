@@ -44,6 +44,16 @@ async def main():
             return {"pid": os.getpid(), "device": context.device_id, "user": context.scope.account_id,
                     "trust": (await app.trust_view(origin=context)).value.status}
         context = app._auth.current_session.context.stamp
+        if op == "provision_backup":
+            return (await app.change_backup_key(origin=context, confirmed=True)).value.status
+        if op == "backup":
+            return (await app.create_backup("history.enc", origin=context)).value.status
+        if op == "preview":
+            result = (await app.preview_restore("history.enc", origin=context)).value
+            return {"status": result.status, "preview": result.preview_id, "inserted": result.inserted}
+        if op == "restore":
+            result = (await app.restore_backup("history.enc", request["preview"], origin=context)).value
+            return {"status": result.status, "inserted": result.inserted}
         if op == "initialize_trust":
             fp = (await app.initialize_trust(origin=context)).value.local_fingerprints
             return {"x25519": fp.x25519, "ed25519": fp.ed25519}

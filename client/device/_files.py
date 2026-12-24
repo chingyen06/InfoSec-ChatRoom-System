@@ -79,7 +79,7 @@ def _read(path, *, limit=MAX_SIZE):
     return blob
 
 
-def _write(path, blob, *, create=False, limit=MAX_SIZE):
+def _write(path, blob, *, create=False, limit=MAX_SIZE, guard=None):
     if not blob or len(blob) > limit:
         raise CorruptKeys("Invalid key file size")
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
@@ -101,6 +101,8 @@ def _write(path, blob, *, create=False, limit=MAX_SIZE):
                 raise DeviceError("Device key file exists")
         else:
             _inspect(path)
+        if guard is not None:
+            guard()
         os.replace(temporary, path)
         if os.name == "posix":
             descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

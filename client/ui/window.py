@@ -3,9 +3,11 @@
 import tkinter as tk
 from dataclasses import replace
 from tkinter import font as tkfont
+from tkinter import messagebox
 from tkinter import ttk
 
 from client.application.auth import AuthenticatedResult
+from client.application.backups import BackupStatus
 from client.application.browser import SessionView
 from client.application.device_initialization import DeviceInitStatus
 from client.application.device_keys import DeviceKeyStatus
@@ -65,6 +67,9 @@ class BrowserWindow(ChatWindowMixin):
         self.logout_button.grid(row=0, column=3, rowspan=2)
         self.backup_button = ttk.Button(header, text="備份／恢復", command=self.open_recovery, state="disabled")
         self.backup_button.grid(row=0, column=2, rowspan=2, padx=(0, 8))
+        self._key_change = None
+        self.backup_key_button = ttk.Button(header, text="建立備份金鑰", command=self.change_backup_key, state="disabled")
+        self.backup_key_button.grid(row=0, column=4, rowspan=2, padx=(8, 0))
         self.body = ttk.Frame(root, padding=(24, 0, 24, 8))
         self.body.grid(row=1, column=0, sticky="nsew")
         self.body.rowconfigure(0, weight=1)
@@ -231,6 +236,7 @@ class BrowserWindow(ChatWindowMixin):
         self.identity.set("離線展示" if self._demo else "尚未登入")
 
     def _clear_workspace(self):
+        self._key_change = None
         self._close_revocation()
         self._close_trust()
         self._own_candidates = ()
@@ -451,6 +457,22 @@ class BrowserWindow(ChatWindowMixin):
         return True
 
     def _reply(self, reply):
+        if reply.channel == "backup_key_change":
+            origin = self._key_change
+            self._key_change = None
+            if self.session is None or self.session.context != origin:
+                return
+            if reply.notice and reply.notice.login_required:
+                self.logout()
+                return
+            result = reply.value
+            if isinstance(result, AuthenticatedResult) and result.context == origin and result.value.status in (
+                    BackupStatus.KEY_CREATED, BackupStatus.KEY_ROTATED):
+                self.status.set("備份專用金鑰已就緒，備份只包含歷史密文。")
+            else:
+                self.status.set("備份金鑰操作未確認，請重新初始化並檢查狀態。")
+            self.refresh_safety()
+            return
         if reply.channel == "revocation_operation":
             if self._revocation_dialog is not None:
                 self._revocation_dialog.reply(reply)
@@ -612,6 +634,23 @@ class BrowserWindow(ChatWindowMixin):
             self.details.trace_remove("write", self._details_trace)
             self.worker.close()
             self.root.destroy()
+
+    def change_backup_key(self):
+        if self.session is None or self.backup_key_button.instate(("disabled",)):
+            return
+        origin, rotate = self.session.context, self._safety.can_backup
+        prompt = ("輪替備份金鑰？舊金鑰只可用於還原原有備份。" if rotate else
+                  "在此裝置建立專用備份金鑰？這不會建立可讀歷史副本，遺失原金鑰也無法補回舊備份。")
+        if not messagebox.askokcancel("備份金鑰", prompt, parent=self.root):
+            return
+        if self.session is None or self.session.context != origin:
+            return
+        self._close_recovery()
+        self._key_change = origin
+        self._chat_controls()
+        self.status.set("正在更新備份金鑰…")
+        self.worker.submit("backup_key_change", lambda app: app.change_backup_key(
+            origin=origin, rotate=rotate, confirmed=True), report_discard=True)
 
     def open_recovery(self):
         if self.session is None:

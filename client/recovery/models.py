@@ -16,6 +16,8 @@ from typing import Any
 from client.recovery.errors import BackupFormatError, RecoveryError, ValidationError
 
 BACKUP_FORMAT_VERSION = 1
+SCOPED_BACKUP_VERSION = 2
+SCOPED_AAD_PREFIX = b"InfoSec-ChatRoom/P4/BackupHeader/v2\n"
 BACKUP_ALGORITHM = "AES-256-GCM"
 AAD_DOMAIN_PREFIX = b"InfoSec-ChatRoom/P4/BackupHeader/v1\n"
 NONCE_LENGTH = 12
@@ -304,10 +306,17 @@ class BackupHeader:
     owner_id: uuid.UUID
     created_at: datetime
     key_id: str
+    scope_id: str | None = None
 
     def __post_init__(self) -> None:
-        if type(self.format_version) is not int or self.format_version != BACKUP_FORMAT_VERSION:
+        if type(self.format_version) is not int or self.format_version not in (BACKUP_FORMAT_VERSION, SCOPED_BACKUP_VERSION):
             raise BackupFormatError(f"Unsupported backup format_version: {self.format_version!r}")
+        if self.format_version == SCOPED_BACKUP_VERSION:
+            if (type(self.scope_id) is not str or len(self.scope_id) != 64
+                    or any(c not in "0123456789abcdef" for c in self.scope_id)):
+                raise BackupFormatError("Invalid backup scope")
+        elif self.scope_id is not None:
+            raise BackupFormatError("Unexpected backup scope")
         if not isinstance(self.algorithm, str) or self.algorithm != BACKUP_ALGORITHM:
             raise BackupFormatError(f"Unsupported backup algorithm: {self.algorithm!r}")
         try:
@@ -340,11 +349,13 @@ class BackupHeader:
             "owner_id": str(self.owner_id),
             "created_at": format_timestamp_utc(self.created_at),
             "key_id": self.key_id,
+            **({"scope_id": self.scope_id} if self.scope_id is not None else {}),
         }
 
     def canonical_aad_bytes(self) -> bytes:
         """Return the canonical AAD byte string binding all header fields."""
-        return AAD_DOMAIN_PREFIX + canonical_json_bytes(self.to_dict())
+        prefix = SCOPED_AAD_PREFIX if self.format_version == SCOPED_BACKUP_VERSION else AAD_DOMAIN_PREFIX
+        return prefix + canonical_json_bytes(self.to_dict())
 
 
 def _decode_strict_base64(value: Any, field_name: str) -> bytes:
@@ -431,9 +442,11 @@ class BackupEnvelope:
             raise BackupFormatError("Backup envelope must be a JSON object")
 
         keys = set(obj.keys())
-        if keys != _ENVELOPE_KEYS:
-            missing = sorted(_ENVELOPE_KEYS - keys)
-            extra = sorted(keys - _ENVELOPE_KEYS)
+        scoped = obj.get("format_version") == SCOPED_BACKUP_VERSION
+        expected = _ENVELOPE_KEYS | {"scope_id"} if scoped else _ENVELOPE_KEYS
+        if keys != expected:
+            missing = sorted(expected - keys)
+            extra = sorted(keys - expected)
             raise BackupFormatError(
                 f"Backup envelope fields mismatch (missing={missing}, extra={extra})"
             )
@@ -445,12 +458,16 @@ class BackupEnvelope:
             owner_id=obj["owner_id"],
             created_at=obj["created_at"],
             key_id=obj["key_id"],
+            scope_id=obj.get("scope_id"),
         )
-        return cls(
+        envelope = cls(
             header=header,
             nonce_b64=obj["nonce"],
             ciphertext_b64=obj["ciphertext"],
         )
+        if scoped and envelope.to_bytes() != raw:
+            raise BackupFormatError("Noncanonical scoped backup")
+        return envelope
 
 
 @dataclass(frozen=True)

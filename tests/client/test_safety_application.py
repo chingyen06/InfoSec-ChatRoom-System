@@ -7,6 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from client.application.auth import StaleOperationError
+from client.application.context import ApplicationContractError
 from client.application.device_initialization import DeviceInitStatus
 from client.application.formal import formal_application
 from client.application.handshakes import HandshakeError
@@ -82,6 +83,27 @@ class SafetyApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.app.create_backup("test.enc")).value.status, "not_configured")
         await self.connected()
         self.assertEqual((await self.safety()).state, SafetyState.CONNECTED)
+
+    async def test_explicit_rotation_keeps_old_backups_and_invalidates_preview(self):
+        await self.ready()
+        with self.assertRaises(ApplicationContractError):
+            await self.app.change_backup_key(origin=self.context)
+        self.assertFalse(list(self.root.rglob("backup.v1")))
+        self.assertEqual((await self.app.change_backup_key(origin=self.context, confirmed=True)).value.status,
+                         "key_created")
+        self.assertEqual((await self.app.create_backup("first.enc")).value.status, "backed_up")
+        preview = (await self.app.preview_restore("first.enc")).value
+        self.assertEqual(preview.status, "preview_ready")
+        rotated = await self.app.change_backup_key(origin=self.context, confirmed=True, rotate=True)
+        self.assertEqual(rotated.value.status, "key_rotated")
+        stale = await self.app.restore_backup("first.enc", preview.preview_id)
+        self.assertEqual(stale.value.status, "preview_required")
+        preview = (await self.app.preview_restore("first.enc")).value
+        self.assertEqual((await self.app.restore_backup("first.enc", preview.preview_id)).value.status, "restored")
+        self.assertEqual((await self.app.create_backup("second.enc")).value.status, "backed_up")
+        await self.app.lock_device_keys(origin=self.context)
+        self.assertFalse((await self.app.client_safety()).value.can_backup)
+        self.assertFalse(list(self.root.rglob("archive*")))
 
     async def test_unlock_failure_cannot_be_bypassed_by_direct_initialize_or_connect(self):
         await self.ready()

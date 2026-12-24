@@ -263,6 +263,12 @@ class BrowserApplication:
     async def backup_view(self, *, origin=None):
         return await self._backups.view(origin=origin)
 
+    async def change_backup_key(self, *, origin, confirmed=False, rotate=False):
+        if confirmed is not True or type(rotate) is not bool or self._safety is None:
+            raise ApplicationContractError("Explicit backup key confirmation required")
+        self._safety.require("backup_key")
+        return await self._backups.change_key(origin, rotate=rotate)
+
     async def create_backup(self, backup_ref, *, origin=None):
         if self._safety is not None and self._backups.configured:
             self._safety.require("backup")
@@ -373,6 +379,7 @@ class BrowserApplication:
             if self._safety is not None and result.value.status is DeviceInitStatus.READY:
                 self._device_keys.initialized(result.context)
                 self._safety.initialized()
+                await self._backups.discover(result.context)
             return result
 
     async def start_messaging(self):
