@@ -70,9 +70,9 @@ def _reject_constant(value: str) -> float:
     raise ValueError(f"{value} is not allowed")
 
 
-def strict_json_loads(raw: str) -> Any:
+def strict_json_loads(raw: str, max_chars: int = MAX_FRAME_CHARS) -> Any:
     """拒絕重複 key、浮點數、NaN/Infinity 與過大的 frame。"""
-    if len(raw) > MAX_FRAME_CHARS:
+    if len(raw) > max_chars:
         raise ValueError("frame too large")
     return json.loads(
         raw,

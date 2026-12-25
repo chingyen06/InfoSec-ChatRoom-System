@@ -75,6 +75,18 @@ class DeviceOut(DevicePublicOut):
     last_seen_at: datetime | None
 
 
+class RecoveryDelivery(BaseModel):
+    """Member 3 `Delivery`；欄位皆為標準 Base64，Server 只驗證簽章與摘要，不解密。"""
+
+    grant: str = Field(description="雙方簽署的授權，解碼後最多 16 KiB")
+    packet: str = Field(description="HPKE 加密金鑰封裝，解碼後最多 16 KiB")
+    snapshot: str = Field(description="加密備份，解碼後最多 10 MiB")
+
+
+class RecoveryReceipt(BaseModel):
+    ref: str = Field(description="grant 原始 bytes 的 SHA-256 hex")
+
+
 class MessageSend(BaseModel):
     """`message` frame 的 data；傳送者身分由連線提供，不接受 sender 欄位。"""
 

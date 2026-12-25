@@ -23,6 +23,9 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 | DELETE | `/devices/{id}` | 是 | 200 `DeviceOut`（status=revoked） | 403 非本人裝置、404 |
 | GET | `/users/{username}/devices` | 是 | 200 `DevicePublicOut[]`（僅有效裝置） | 404 查無使用者 |
 | GET | `/messages?peer_id=<uuid>[&device_id=<uuid>][&session_id=<uuid>][&type=message\|key_exchange]` | 是 | 200 `MessageOut[]` | 401 token 無效 |
+| POST | `/recovery/transfers/{grant_id}` | 來源裝置 | 200 `{"ref"}` | 見[備份移轉](#備份移轉recovery-transfer-relay) |
+| GET | `/recovery/transfers/{grant_id}` | 目標裝置 | 200 `RecoveryDelivery` | 同上 |
+| DELETE | `/recovery/transfers/{grant_id}` | 來源或目標裝置 | 204 | 同上 |
 
 ### 資料結構
 
@@ -82,6 +85,88 @@ Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須�
 ### 歷史訊息
 
 `GET /messages?peer_id=<uuid>` 回傳目前使用者與 `peer_id` 之間的雙向訊息，依時間由舊到新排序，最多最近 100 筆。`device_id` 僅回傳送出或收件裝置為該裝置的訊息；`session_id` 僅回傳該 Session 的訊息；`type` 篩選 `message` 或 `key_exchange`（`key_exchange` 只會查到舊資料，金鑰協商封包不寫入歷史）。
+
+### 備份移轉（Recovery Transfer Relay）
+
+來源裝置（B2）把加密備份與 HPKE 金鑰封裝交給同帳號的目標裝置（B3）。Client 實作為 `client/transport/recovery_relay.py`。
+
+`RecoveryDelivery`（POST 請求與 GET 回應相同，不接受其他欄位）：
+
+```json
+{ "grant": "<base64>", "packet": "<base64>", "snapshot": "<base64>" }
+```
+
+| 欄位 | 內容 | 解碼後上限 |
+|---|---|---|
+| `grant` | 雙方簽署的授權（canonical JSON） | 16 KiB |
+| `packet` | HPKE 加密金鑰封裝，由來源裝置簽署 | 16 KiB |
+| `snapshot` | 加密備份 | 10 MiB |
+
+POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
+
+**裝置身分**
+
+請求只帶 `Authorization: Bearer <token>`。Server 以「使用同一個 token 完成[裝置認證](#裝置認證challenge-response)、且仍在線的 WebSocket 連線」決定呼叫的裝置，因此：
+
+- 呼叫期間必須保持已認證的 `/ws` 連線；沒有連線、尚未認證或連線已關閉時回 403。
+- 每台裝置各自登入。同一個 token 同時對應多台裝置時無法判定身分，回 403。
+- Server 重啟後，裝置重新完成認證即可繼續使用未過期的授權。
+
+**上傳檢查**
+
+1. `grant` 為 canonical JSON，欄位符合 `RecoveryTerms`，`grant_id` 與路徑相同。
+2. `scope.account_id`、`source_device`、`server_id` 分別等於呼叫者帳號、呼叫裝置與本 Server 的 `SERVER_ID`。
+3. 來源與目標裝置屬於同一帳號且有效，指紋與已登記公鑰相符。
+4. 目標裝置與來源裝置的 Ed25519 簽章有效。
+5. `issued` 不晚於現在、`expires` 尚未到，且有效期不超過 300 秒。
+6. `snapshot` 的 SHA-256 等於 `backup_digest`。
+7. `packet` 的 metadata（版本、suite、terms、grant 摘要）與 `grant` 一致，密文長度符合金鑰數量，來源簽章有效。
+
+**狀態碼**
+
+| 狀態 | 原因 |
+|---|---|
+| 401 | token 無效 |
+| 403 | 沒有已認證的裝置連線，或帳號、裝置、Server 與授權不符 |
+| 404 | GET 的 `grant_id` 尚未上傳，或紀錄已超過保留期限 |
+| 408 | 上傳逾時 |
+| 409 | 相同 `grant_id` 已用於不同內容 |
+| 410 | 授權已過期、取消，或任一方裝置已撤銷 |
+| 413 | 欄位或整個請求超過大小上限 |
+| 422 | JSON、Base64、欄位、簽章、摘要、封裝 metadata 或有效期不符；`grant_id` 不是正規格式 UUIDv4 |
+| 429 | 超過請求頻率（附 `Retry-After`）或帳號容量 |
+
+**生命週期**
+
+- 相同內容重送為冪等，回傳相同 `ref`；GET 在有效期內可重複下載。
+- DELETE 為冪等。上傳前取消也會被記錄，之後以同一 `grant_id` 上傳回 410。
+- 撤銷任一方裝置時，相關授權在同一個交易內失效。
+- 取消、撤銷或過期後，內容自資料庫清除，只保留狀態。
+- 授權狀態存於資料庫，Server 重啟後不變。
+
+**通知**
+
+授權因取消或撤銷而結束時，雙方裝置的在線連線各收到一次 `error` frame，`detail` 為 `grant_id`：
+
+```json
+{ "v": 1, "type": "error", "code": "recovery_cancelled", "detail": "<grant_id>" }
+```
+
+`code` 為 `recovery_cancelled` 或 `recovery_revoked`。過期不發通知，Client 依 `expires` 判斷。離線裝置不會補送，下次 GET 或 POST 會得到 410。
+
+**限制設定**
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `RECOVERY_MAX_ACTIVE_TRANSFERS` | 4 | 每帳號同時有效的授權數 |
+| `RECOVERY_MAX_ACCOUNT_BYTES` | 33554432 | 每帳號有效授權的總位元組數 |
+| `RECOVERY_UPLOADS_PER_MINUTE` | 10 | 每帳號每分鐘 POST 次數 |
+| `RECOVERY_REQUESTS_PER_MINUTE` | 60 | 每帳號每分鐘 GET 與 DELETE 合計次數 |
+| `RECOVERY_UPLOAD_TIMEOUT_SECONDS` | 30 | 接收請求內容的時限 |
+| `RECOVERY_CLEANUP_INTERVAL_SECONDS` | 30 | 過期清理間隔 |
+| `RECOVERY_RETENTION_SECONDS` | 86400 | 已結束紀錄的保留時間，最少 300 秒 |
+
+請求頻率計數與連線身分存在單一 Server 行程的記憶體，不支援多個 worker。Client 只接受 HTTPS，部署時須在 Server 前終止 TLS；反向代理的請求大小上限須至少 15 MiB。
 
 ## WebSocket
 
@@ -340,11 +425,12 @@ Client 傳送：
 | `identity_mismatch` | 金鑰協商封包的身分或方向與連線、路由不符 |
 | `unknown_session` | `response` 或 `confirmation` 沒有對應的 `init` |
 | `session_conflict` | `session_id` 已綁定其他裝置組合 |
+| `recovery_cancelled`、`recovery_revoked` | 備份移轉授權已取消或因裝置撤銷而失效，`detail` 為 `grant_id`，見[備份移轉](#備份移轉recovery-transfer-relay) |
 | `server_error` | Server 暫時性失敗（如資料庫中斷）；封包可能已儲存，原封包重送即可 |
 
 ### Server 的信任邊界
 
-Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、訊息與握手的簽章驗證、指紋比對由 Client 負責。Server 唯一驗證的簽章是裝置認證的 `auth_proof`，用的是該裝置已登記的 Ed25519 公鑰，目的是確認連線者持有裝置私鑰；它不代表 Server 背書公鑰的真實性（指紋仍須由 Client 以可信管道比對）。`version` 1 的 `ciphertext` 為明文，僅供 Phase 1 相容。
+Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、訊息與握手的簽章驗證、指紋比對由 Client 負責。Server 只驗證裝置認證的 `auth_proof` 與備份移轉的授權、封裝簽章，用的都是裝置已登記的 Ed25519 公鑰，目的是確認裝置身分並拒絕無效上傳；備份移轉的金鑰封裝與備份只以密文保存，Server 沒有可解密的金鑰。這些驗證不代表 Server 背書公鑰的真實性（指紋仍須由 Client 以可信管道比對）。`version` 1 的 `ciphertext` 為明文，僅供 Phase 1 相容。
 
 ## 資料表
 
@@ -356,6 +442,6 @@ Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 
 | devices | 使用者裝置與兩把公鑰、狀態 |
 | messages | 加密訊息的密文信封 |
 | device_challenges | 裝置認證的一次性 Challenge 與使用狀態 |
+| recovery_transfers | 備份移轉的授權狀態與密文 |
+| recovery_cancellations | 上傳前取消的授權 |
 | schema_migrations | 已套用的 migration 版本 |
-
-`backups` 與 Recovery 相關資料表於 Phase 4 新增。
