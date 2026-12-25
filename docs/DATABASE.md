@@ -83,15 +83,50 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 
 唯一限制 `uq_messages_device_session_sequence`：`(sender_device_id, recipient_device_id, session_id, sequence)`。
 
+## recovery_transfers
+
+備份移轉（[API.md](API.md#備份移轉recovery-transfer-relay)）的授權與密文。由 `create_all` 建立，不需要 migration。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| grant_id | UUID | 主鍵 |
+| user_id | UUID | FK users.id，已索引 |
+| source_device_id | UUID | FK devices.id，上傳裝置，已索引 |
+| target_device_id | UUID | FK devices.id，下載裝置，已索引 |
+| grant_digest | varchar(64) | grant 的 SHA-256 hex，即 `ref` |
+| content_digest | varchar(64) | 三個欄位的合併摘要，用於判斷重送內容是否相同 |
+| size | integer | 三個欄位的總位元組數 |
+| status | varchar(16) | `active`、`cancelled`、`revoked`、`expired` |
+| grant、packet、snapshot | bytea | 簽署授權、HPKE 封裝、加密備份；非 `active` 時為 null |
+| created_at | timestamptz | 上傳時間 |
+| expires_at | timestamptz | 授權到期時間，已索引 |
+| closed_at | timestamptz | 結束時間，有效時為 null |
+
+- `ck_recovery_transfers_content`：`active` 時三個內容欄位皆須存在，其他狀態皆須為 null。
+- 同帳號的上傳、取消與裝置撤銷以 `users` 資料列鎖序列化，容量檢查與撤銷不受並行請求影響。
+- 背景清理定期把到期授權改為 `expired` 並清除內容，再刪除超過保留時間的紀錄。
+
+## recovery_cancellations
+
+上傳前取消的授權，只對取消裝置參與的授權生效；超過保留時間後刪除。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| grant_id | UUID | 主鍵之一 |
+| device_id | UUID | 主鍵之一，FK devices.id，取消的裝置 |
+| created_at | timestamptz | 已索引 |
+
 ## 關聯
 
 ```
 users 1 ─── * devices
 devices 1 ─── * device_challenges
+devices 1 ─── * recovery_transfers (source_device_id / target_device_id)
+devices 1 ─── * recovery_cancellations
 users 1 ─── * messages (sender_id / recipient_id)
 devices 1 ─── * messages (sender_device_id / recipient_device_id)
 ```
 
 ## Server 不持有的資料
 
-私鑰、Session Key、明文訊息、訊息與握手的 Ed25519 簽章驗證結果、金鑰協商封包。裝置認證的 Challenge 只保存隨機值與使用狀態，不保存簽章。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。
+私鑰、Session Key、備份與歷史金鑰、明文訊息與備份、訊息與握手的 Ed25519 簽章驗證結果、金鑰協商封包。裝置認證的 Challenge 只保存隨機值與使用狀態，不保存簽章。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。

@@ -187,7 +187,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
         if device_id is None:
             manager.add(user_id, websocket)  # 僅限 Phase 1 明文；加密 frame 需要 device_id
         else:
-            manager.add_pending(user_id, websocket, device_id)
+            manager.add_pending(user_id, websocket, device_id, token)
             if not await DeviceAuthenticator(websocket, user_id, device_id).run():
                 return
         await handler.serve()
