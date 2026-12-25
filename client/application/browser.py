@@ -136,9 +136,12 @@ class BrowserApplication:
                         if device_integrations is not None else None)
         self._page_size = page_size
         self._server_generation = 0
+        from client.application.desktop_transfer import DesktopTransfer
+        self._transfer = DesktopTransfer(self)
         self._unsubscribe_integration = self._auth.subscribe_invalidation(self._integration_changed)
 
     def _integration_changed(self):
+        self._transfer.invalidate()
         if self._device_integrations is not None:
             session = self._auth.current_session
             self._device_integrations.context_changed(session.context.stamp if session else None)
@@ -212,6 +215,7 @@ class BrowserApplication:
         if self._safety is not None:
             self._safety.close()
         self._auth.logout()
+        await self._transfer.close()
         await self._revocations.close()
         operations = [self._messaging.close(), self._trust.close(), self._recent.close(), self._backups.close(), self._device_keys.close()]
         if self._device_integrations is not None:
@@ -288,6 +292,9 @@ class BrowserApplication:
                 if self._auth.accepts(origin):
                     self._backups.invalidate_preview()
         return await self._auth.run(operation)
+
+    async def transfer(self, action, *, origin, dialog, **inputs):
+        return await self._transfer.perform(action, origin, dialog, **inputs)
 
     async def backup_view(self, *, origin=None):
         return await self._backups.view(origin=origin)
@@ -443,6 +450,7 @@ class BrowserApplication:
             raise
 
     async def stop_messaging(self):
+        self._transfer.invalidate()
         if self._device_integrations is not None:
             self._device_integrations.retire(keep_context=True)
         view = await self._messaging.stop()

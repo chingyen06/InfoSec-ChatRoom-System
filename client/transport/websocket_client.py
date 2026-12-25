@@ -67,6 +67,7 @@ class WebSocketTransport:
         self._lifecycle = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._receive_lock = asyncio.Lock()
+        self.frame_observer = None
 
     def _failure(self, run, failure):
         return WebSocketFailure(failure.kind, context=run.context.stamp, close_code=failure.close_code,
@@ -168,6 +169,8 @@ class WebSocketTransport:
                             raise WebSocketFailure("protocol")
                         if len(raw) > MAX_FRAME_CHARS:
                             raise WebSocketFailure("frame_too_large")
+                        if self.frame_observer is not None and self.frame_observer(raw):
+                            continue
                         await run.queue.put(FrameReceived(run.context.stamp, raw))
                         run.available.set()
                 except WebSocketFailure as error:

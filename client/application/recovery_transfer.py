@@ -18,6 +18,10 @@ class TransferReview:
     history: bool
     expires: int
     challenge_digest: str
+    backup_id: str = ""
+    backup_digest: str = ""
+    backup_key: str = ""
+    archive_keys: tuple[str, ...] = ()
 
 
 class TransferDecision:
@@ -36,7 +40,8 @@ class TransferDecision:
             operation._keys.endpoint.verify(t, operation.request)
         self.review = TransferReview(t.source_device, t.target_device, t.source.x25519, t.source.ed25519,
                                      t.target.x25519, t.target.ed25519, t.backup_ref, bool(t.archive_keys),
-                                     t.expires, digest(t.encode()))
+                                     t.expires, digest(t.encode()), t.backup_id, t.backup_digest,
+                                     t.backup_key, t.archive_keys)
 
     def decide(self, review, *, confirmed=False):
         require(type(review) is TransferReview and review == self.review)

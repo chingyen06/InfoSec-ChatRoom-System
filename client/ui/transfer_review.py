@@ -1,5 +1,6 @@
 """Modal confirmation for the opt-in transfer worker."""
 
+from datetime import datetime, timezone
 from tkinter import messagebox
 
 from client.application.recovery_transfer import TransferReview
@@ -14,6 +15,9 @@ def confirm_transfer(parent, review):
         f"請在兩台裝置上分別核對以下指紋。\n\n"
         f"來源 {review.source_device}\nX25519  {review.source_x}\nEd25519  {review.source_ed}\n\n"
         f"目標 {review.target_device}\nX25519  {review.target_x}\nEd25519  {review.target_ed}\n\n"
-        f"備份 {review.backup_ref}（{history}）\n\n確認指紋一致並允許本次移轉？",
+        f"備份 {review.backup_ref}（{history}）\n快照 {review.backup_id}\n"
+        f"SHA-256  {review.backup_digest}\n備份金鑰 ID  {review.backup_key}\n"
+        f"歷史金鑰 ID  {', '.join(review.archive_keys) or '無'}\n"
+        f"有效至 {datetime.fromtimestamp(review.expires, timezone.utc).isoformat()}\n\n確認指紋一致並允許本次移轉？",
         parent=parent, default=messagebox.NO,
     )

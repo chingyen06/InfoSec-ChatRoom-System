@@ -86,14 +86,24 @@ class RecoveryDialog:
         footer.grid(row=7, column=0, sticky="ew", pady=(10, 0))
         self.refresh_button = ttk.Button(footer, text="重新檢查設定", command=self.refresh)
         self.refresh_button.pack(side="left")
-        ttk.Button(footer, text="跨裝置恢復", state="disabled").pack(side="left", padx=6)
+        self.transfer = None
+        self.transfer_button = ttk.Button(footer, text="跨裝置恢復", command=self.open_transfer)
+        self.transfer_button.pack(side="left", padx=6)
         ttk.Button(footer, text="關閉", command=self.close).pack(side="right")
-        ttk.Label(frame, text="清單最多顯示 100 筆，亦可輸入檔名；跨裝置恢復尚未設定。", style="Muted.TLabel").grid(row=8, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(frame, text="清單最多顯示 100 筆，亦可輸入檔名；跨裝置恢復需連線並核對雙方指紋。", style="Muted.TLabel").grid(row=8, column=0, sticky="w", pady=(6, 0))
         self._trace = self.filename.trace_add("write", self._edited)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
 
+    def open_transfer(self):
+        from client.ui.desktop_transfer import TransferWindow
+        if self.transfer is None:
+            self.transfer = TransferWindow(self)
+        else:
+            self.transfer.window.lift()
+
     def controls(self):
+        self.transfer_button.configure(state="disabled" if self.busy else "normal")
         enabled = self.ready and not self.busy and self.parent.session is not None and self.parent.session.context == self.context
         self.backup_button.configure(state="normal" if enabled else "disabled")
         self.preview_button.configure(state="normal" if enabled else "disabled")
@@ -150,6 +160,10 @@ class RecoveryDialog:
         self.submit("restore", lambda app: app.restore_backup(ref, token, origin=origin), ref)
 
     def reply(self, reply):
+        if reply.channel.startswith("recovery_transfer_"):
+            if not self.closed and self.transfer is not None:
+                self.transfer.reply(reply)
+            return
         if self.closed:
             return
         if not reply.discarded and not reply.notice:
@@ -207,6 +221,8 @@ class RecoveryDialog:
         if self.closed:
             return
         self.closed = True
+        if self.transfer is not None:
+            self.transfer.close(force=True)
         self.worker.cancel_channels("recovery_")
         self.preview_id = None
         self.filename.trace_remove("write", self._trace)
