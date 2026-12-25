@@ -97,6 +97,12 @@ class UnconfiguredRecoveryAuthorizer:
             ),
         )
 
+    def restore_authorized(self, request, account, recovery_manager, *, dry_run):
+        raise AuthorizationRequiredError("Cross-device recovery unavailable")
+
+    def invalidate_request(self, request):
+        pass
+
 
 class RecoveryManager:
     """Validates, decrypts, verifies, and atomically restores encrypted backups."""
@@ -125,6 +131,11 @@ class RecoveryManager:
         dry_run: bool = False,
     ) -> RecoveryResult:
         """Verify and restore an encrypted backup for account without losing local history."""
+        return self._restore(account, backup_ref, dry_run=dry_run)
+
+    def _verified_snapshot(self, account, backup_ref, *, grant=None):
+        if getattr(self._key_provider, "transfer_only", False) is not (grant is not None):
+            raise AuthorizationRequiredError("A transfer key requires a bound cross-device grant")
         # 1. Read and enforce byte size limit.
         raw = self._storage.read_bytes(backup_ref, max_bytes=self._config.max_backup_bytes)
         if len(raw) > self._config.max_backup_bytes:
@@ -134,6 +145,8 @@ class RecoveryManager:
 
         # 2. Parse & validate envelope format/version (header remains untrusted until AEAD succeeds).
         envelope = BackupEnvelope.from_bytes(raw)
+        if grant is not None:
+            grant.verify_snapshot(raw, envelope.header, self._key_provider)
         if envelope.header.algorithm != self._cipher.algorithm:
             raise BackupFormatError(
                 f"Backup algorithm {envelope.header.algorithm!r} does not match cipher {self._cipher.algorithm!r}"
@@ -158,10 +171,17 @@ class RecoveryManager:
         # 5. Parse decrypted payload and validate owner + all message records before any write.
         messages = self._parse_and_validate_payload(plaintext, envelope, account.account_id)
 
+        return raw, envelope, messages
+
+    def _restore(self, account, backup_ref, *, dry_run, grant=None):
+        _, envelope, messages = self._verified_snapshot(account, backup_ref, grant=grant)
+        scope_id = envelope.header.scope_id
+        repository = self._repository if grant is None else grant.bind(self._repository, messages)
+
         # 6. Check duplicates/conflicts and import atomically in a single transaction.
         if scope_id is not None:
             self._key_provider.check_current()
-        batch_result = self._repository.import_messages_atomic(
+        batch_result = repository.import_messages_atomic(
             account.account_id,
             messages,
             dry_run=dry_run,
@@ -322,6 +342,10 @@ class RecoveryRequestManager:
                 failure_reason=failure_reason if failure_reason is not None else current.failure_reason,
                 result=result if result is not None else current.result,
             )
+            if (current.mode is RecoveryMode.CROSS_DEVICE
+                    and next_status in (RecoveryRequestStatus.CANCELLED, RecoveryRequestStatus.FAILED)
+                    and isinstance(self._authorizer, RecoveryAuthorizer)):
+                self._authorizer.invalidate_request(current)
             self._requests[updated.request_id] = updated
             return updated
 
@@ -367,9 +391,17 @@ class RecoveryRequestManager:
                 )
 
         decision = self._authorizer.authorize_cross_device_recovery(req, proof=proof)
-        if not decision.authorized:
-            raise AuthorizationRequiredError(decision.reason)
-        if not isinstance(decision.authorization_ref, str) or not decision.authorization_ref.strip():
+        with self._lock:
+            if self.get_request(request_id).status != RecoveryRequestStatus.PENDING_AUTH:
+                raise InvalidStateTransitionError("Request changed during authorization")
+        if (type(decision) is not AuthorizationDecision or decision.authorized is not True
+                or not isinstance(self._authorizer, RecoveryAuthorizer)
+                or type(decision.authorized_by_device_id) is not str
+                or not decision.authorized_by_device_id.strip()
+                or decision.authorized_by_device_id == req.target_device_id):
+            raise AuthorizationRequiredError("Cross-device authorization denied")
+        if (type(decision.authorization_ref) is not str or not decision.authorization_ref
+                or decision.authorization_ref.strip() != decision.authorization_ref):
             raise AuthorizationRequiredError(
                 "Authorizer granted access without a valid authorization_ref"
             )
@@ -377,7 +409,7 @@ class RecoveryRequestManager:
             req,
             RecoveryRequestStatus.AUTHORIZED,
             expected_status=RecoveryRequestStatus.PENDING_AUTH,
-            authorization_ref=decision.authorization_ref.strip(),
+            authorization_ref=decision.authorization_ref,
         )
 
     def execute_cross_device_restore(
@@ -410,7 +442,9 @@ class RecoveryRequestManager:
                     f"not {account.device_id!r}"
                 )
 
-            chosen_ref = backup_ref if backup_ref is not None else req.backup_ref
+            if type(dry_run) is not bool or backup_ref is not None:
+                raise AuthorizationRequiredError("Cannot override an authorized backup")
+            chosen_ref = req.backup_ref
             if not isinstance(chosen_ref, str) or not chosen_ref.strip():
                 raise ValidationError("backup_ref must be provided to execute restore")
 
@@ -422,17 +456,20 @@ class RecoveryRequestManager:
                 )
 
         if dry_run:
-            result = recovery_manager.restore_backup(account, chosen_ref, dry_run=True)
-            return replace(req, result=result)
+            result = self._authorizer.restore_authorized(req, account, recovery_manager, dry_run=True)
+            with self._lock:
+                if self.get_request(request_id) != req:
+                    raise InvalidStateTransitionError("Request changed during preview")
+                return replace(req, result=result)
 
         try:
-            result = recovery_manager.restore_backup(account, chosen_ref, dry_run=False)
-        except Exception as exc:
+            result = self._authorizer.restore_authorized(restoring_req, account, recovery_manager, dry_run=False)
+        except Exception:
             self._transition(
                 restoring_req,
                 RecoveryRequestStatus.FAILED,
                 expected_status=RecoveryRequestStatus.RESTORING,
-                failure_reason=str(exc) or type(exc).__name__,
+                failure_reason="Cross-device restore failed",
             )
             raise
         return self._transition(

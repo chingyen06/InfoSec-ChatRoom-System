@@ -63,6 +63,7 @@ class RecoveryRepositoryAdapter:
     scope: AccountScope
     transaction_guard: Callable[[], None] | None = None
     archive: ArchiveRepository | None = None
+    recovery_grant: object | None = None
 
     def __post_init__(self):
         if not isinstance(self.database, LocalDatabase) or type(self.scope) is not AccountScope:
@@ -136,11 +137,15 @@ class RecoveryRepositoryAdapter:
             with closing(self.database.connect()) as connection:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE" if write else "BEGIN DEFERRED")
+                    if self.recovery_grant is not None:
+                        self.recovery_grant.begin(connection, write)
                     yield connection
                     if self.transaction_guard is not None:
                         self.transaction_guard()
                     if self.archive is not None:
                         self.archive.grant.check()
+                    if self.recovery_grant is not None:
+                        self.recovery_grant.finish(connection, write)
         except ArchiveError:
             raise BackupCryptoError("Archive authentication failed") from None
         except (sqlite3.Error, LocalDatabaseError):

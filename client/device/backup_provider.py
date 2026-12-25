@@ -17,6 +17,12 @@ from client.protocol.canonical import canonical_json_bytes
 from client.recovery.errors import BackupKeyError
 
 
+def snapshot_scope(scope, device_id):
+    fields = {"server": scope.server_url, "account": scope.account_id,
+              "device": device_id, "purpose": KeyPurpose.BACKUP.value}
+    return hashlib.sha256(b"InfoSec-ChatRoom/P4/BackupScope/v2\x00" + canonical_json_bytes(fields)).hexdigest()
+
+
 class _ScopedKeys:
     """Worker-only provider. No key bytes survive between calls."""
 
@@ -37,9 +43,7 @@ class _ScopedKeys:
         if account.device_id != self._context.device_id or restore is not (self._use is KeyUse.DECRYPT):
             raise BackupKeyError("Backup key unavailable")
         self.check_current()
-        fields = {"server": self._context.scope.server_url, "account": str(self._owner),
-                  "device": account.device_id, "purpose": KeyPurpose.BACKUP.value}
-        return hashlib.sha256(b"InfoSec-ChatRoom/P4/BackupScope/v2\x00" + canonical_json_bytes(fields)).hexdigest()
+        return snapshot_scope(self._context.scope, account.device_id)
 
     def _require_owner(self, owner):
         if type(owner) is not UUID or owner != self._owner:

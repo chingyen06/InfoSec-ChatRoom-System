@@ -65,6 +65,8 @@ class BackupManager:
         key_id: str | None = None,
     ) -> BackupResult:
         """Export an encrypted, integrity-protected backup of account's local messages."""
+        if getattr(self._key_provider, "transfer_only", False) is not False:
+            raise BackupKeyError("Transfer keys cannot create backups")
         scope_id = backup_scope(self._key_provider, account, restore=False)
         version = SCOPED_BACKUP_VERSION if scope_id is not None else BACKUP_FORMAT_VERSION
         chosen_key_id = (

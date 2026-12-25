@@ -28,6 +28,7 @@ class SecureDeviceProvider:
     def __init__(self, root: Path, unlock: Callable[[AccountScope], bytes | None]):
         self._root = Path(root)
         self._unlock = unlock
+        self._authenticated = None
 
     def _secret(self, scope):
         try:
@@ -139,6 +140,11 @@ class SecureDeviceProvider:
             raise DeviceError("Invalid device identity")
         challenge = DeviceChallenge.parse(raw, identity.scope, identity.device_id, connection_id, server_id=server_id)
         return await asyncio.to_thread(self._with_binding, identity, revoke=False, challenge=challenge)
+
+    def recovery_endpoint(self, context, peer_device, authority, *, current):
+        """Pin this authenticated login and both devices for a recovery operation on a worker."""
+        from client.device._recovery_endpoint import RecoveryEndpoint
+        return RecoveryEndpoint(self, context, peer_device, authority, current)
 
     def _with_binding(self, identity, *, revoke, resolver=None, challenge=None):
         if type(identity) is not DeviceIdentity:

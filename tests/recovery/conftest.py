@@ -117,6 +117,13 @@ class FakeRecoveryAuthorizer:
         self._reason = reason
         self.seen_requests: list[RecoveryRequest] = []
 
+    def invalidate_request(self, request):
+        self._authorize = False
+
+    def restore_authorized(self, request, account, recovery_manager, *, dry_run):
+        assert self._authorize and request.authorization_ref == self._authorization_ref
+        return recovery_manager.restore_backup(account, request.backup_ref, dry_run=dry_run)
+
     def authorize_cross_device_recovery(
         self,
         request: RecoveryRequest,

@@ -58,6 +58,8 @@ async def authenticate_device(socket, context: ContextStamp, identity: DeviceIde
                 or context.scope != identity.scope or context.device_id != identity.device_id):
             raise AuthenticationRejected("auth_failed")
         binding = _Binding(provider._root, identity) if isinstance(provider, SecureDeviceProvider) else None
+        if binding is not None:
+            provider._authenticated = None
         async with asyncio.timeout(65):
             challenge = _data(await socket.recv(), "auth_challenge")
             connection_id = challenge.get("connection_id")
@@ -77,6 +79,7 @@ async def authenticate_device(socket, context: ContextStamp, identity: DeviceIde
                 # Another process can revoke the device while auth_ok is in flight.
                 if await provider.load_identity(identity.scope) != identity or binding.stopped.is_set():
                     raise AuthenticationRejected("auth_failed")
+                provider._authenticated = (context, binding, server_id, connection_id)
             accepted = True
             return connection_id
     except (AuthenticationRejected, WebSocketFailure) as error:
