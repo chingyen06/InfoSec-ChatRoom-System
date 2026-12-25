@@ -1,7 +1,7 @@
 """Worker-only signing boundary for a previously authenticated device connection."""
 
 from client.application.context import ContextStamp
-from client.crypto.key_manager import deserialize_ed25519_public_key
+from client.crypto.key_manager import deserialize_ed25519_public_key, deserialize_x25519_public_key
 from client.crypto.serialization import decode_base64
 from client.crypto.signature import sign_message
 from client.device._container import _open
@@ -47,6 +47,7 @@ class RecoveryEndpoint:
                 self.source, self.target = local, record.fingerprints
                 self.source_key, self.target_key = local_key, remote_key
                 self.target_device = peer
+                self.target_x = deserialize_x25519_public_key(decode_base64(record.x25519_public_key))
             else:
                 self.source, self.target = record.fingerprints, local
                 self.source_key, self.target_key = remote_key, local_key

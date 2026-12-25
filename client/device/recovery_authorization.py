@@ -77,6 +77,8 @@ class SourceApproval:
         raw, envelope, messages = manager._verified_snapshot(account, ref)
         header = envelope.header
         ids = _archive_ids(manager._repository, messages, source=ctx)
+        self._original_digest = digest(raw)
+        raw, header, ids = self._prepare(account, ref, messages, raw, header, ids)
         now = int(time())
         self._terms = RecoveryTerms(ctx.scope, endpoint.server_id, str(request.request_id), str(uuid4()),
                                     ctx.device_id, endpoint.target_device, endpoint.source, endpoint.target,
@@ -84,6 +86,9 @@ class SourceApproval:
                                     header.key_id, ids, secrets.token_bytes(32), now, now + MAX_LIFETIME)
         _check_snapshot(self._terms, raw, header)
         self.check()
+
+    def _prepare(self, account, ref, messages, raw, header, ids):
+        return raw, header, ids
 
     @property
     def terms(self):
@@ -106,7 +111,7 @@ class SourceApproval:
             require(confirmed is True and not self._closed)
             self.check()
             raw = self._manager._storage.read_bytes(self.terms.backup_ref, max_bytes=BackupConfig().max_backup_bytes)
-            require(type(raw) is bytes and digest(raw) == self.terms.backup_digest)
+            require(type(raw) is bytes and digest(raw) == self._original_digest)
             result = self._endpoint.approve(self.terms, self._request, proof, confirmed=confirmed)
             self.check()
             self._closed = True
@@ -135,7 +140,7 @@ class RecoveryAuthorizer:
             self._endpoint.verify(terms, request)
             signature = self._endpoint.prove(terms, request)
             ledger = GrantLedger(self._repo.database, terms.request_id, terms.grant_id, digest(terms.challenge))
-            ledger.register()
+            ledger.register(getattr(self._transfer, "register_pending", None))
             self._ledger, self._terms, self._proof = ledger, terms, signature
             self._endpoint.verify(terms, request)
             return signature
@@ -218,4 +223,7 @@ class _Import:
         self.begin(db, write)
         if write:
             self.owner._ledger.consume(db, self.request.authorization_ref)
+            consume = getattr(self.owner._transfer, "consume", None)
+            if consume is not None:
+                consume(db, self.request.authorization_ref)
         self.check()

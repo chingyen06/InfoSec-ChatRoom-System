@@ -1,2 +1,3 @@
 -r requirements.txt
+cryptography>=49,<50
 websockets>=14.1,<15

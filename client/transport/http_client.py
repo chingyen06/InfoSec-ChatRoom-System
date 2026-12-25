@@ -65,7 +65,7 @@ class HttpResponseError(HttpClientError):
 class _Response(Protocol):
     status: int
 
-    def read(self) -> bytes: ...
+    def read(self, size: int = -1) -> bytes: ...
     def close(self) -> None: ...
 
 
@@ -140,6 +140,7 @@ class HttpClient:
         token: str | None = None,
         params: Mapping[str, str | int | None] | None = None,
         json_body: object = None,
+        max_response_bytes: int | None = None,
     ):
         """Return decoded JSON (None for empty 204); raise typed failures.
 
@@ -191,7 +192,9 @@ class HttpClient:
                 raise HttpRequestError("HTTP body must be representable JSON") from None
             headers["Content-Type"] = "application/json"
         request = Request(url, data=body, headers=headers, method=method.upper())
-        status, raw = await asyncio.to_thread(self._perform, request)
+        if max_response_bytes is not None and (type(max_response_bytes) is not int or max_response_bytes <= 0):
+            raise HttpRequestError("Invalid response limit")
+        status, raw = await asyncio.to_thread(self._perform, request, max_response_bytes)
         try:
             payload = None if status == 204 and not raw else _decode(raw)
         except (ValueError, UnicodeError, RecursionError):
@@ -202,14 +205,17 @@ class HttpClient:
             raise _response_error(status, payload)
         return payload
 
-    def _perform(self, request: Request) -> tuple[int, bytes]:
+    def _perform(self, request: Request, limit: int | None = None) -> tuple[int, bytes]:
         try:
             try:
                 response = self._opener.open(request, timeout=self._timeout)
             except HTTPError as error:
                 response = error
             with closing(response):
-                return response.status, response.read()
+                raw = response.read() if limit is None else response.read(limit + 1)
+                if limit is not None and len(raw) > limit:
+                    raise HttpTransportError("invalid_response")
+                return response.status, raw
         except TimeoutError:
             raise HttpTransportError("timeout") from None
         except URLError as error:

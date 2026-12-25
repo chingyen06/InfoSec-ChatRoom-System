@@ -20,7 +20,7 @@ class ArchiveExpired(ArchiveError):
     """Only raised after verifying the record and its capture timestamp."""
 
 
-def _metadata(grant, envelope, kind, identifier, digest):
+def _metadata(grant, envelope, kind, identifier, digest, origin=None):
     context = grant.context
     h = envelope.header
     owner = (context.scope.account_id, context.device_id)
@@ -30,17 +30,22 @@ def _metadata(grant, envelope, kind, identifier, digest):
         local = h.sender_id, h.sender_device_id
     else:
         raise ValueError
-    if local != owner or h.version != 2:
+    if origin is not None and (kind == "pending" or origin == owner[1]):
+        raise ValueError
+    if local != (owner[0], origin if origin is not None else owner[1]) or h.version != 2:
         raise ValueError
     return {"server": context.scope.server_url, "account": owner[0], "device": owner[1],
             "purpose": "archive", "id": identifier, "session": h.session_id, "sequence": h.sequence,
             "digest": digest, "kind": kind}
 
 
-def _binding(grant, message, kind):
+def _binding(grant, message, kind, origin=None):
     envelope = SecureMessageEnvelope.from_message_out(message.to_message_out())
     digest = hashlib.sha256(message.raw_json.encode("utf-8")).hexdigest()
-    return _metadata(grant, envelope, kind, message.id, digest)
+    binding = _metadata(grant, envelope, kind, message.id, digest, origin)
+    if origin is not None:
+        binding["origin"] = origin
+    return binding
 
 
 def _pending(grant, envelope, local_id):
@@ -54,6 +59,8 @@ def _seal(grant, binding, plaintext, captured):
     salt = os.urandom(32)
     header = {"version": 1, "key": grant.active, "kind": binding["kind"], "captured": captured,
               "salt": encode_base64(salt)}
+    if "origin" in binding:
+        header.update(version=2, origin=binding["origin"])
     aad = _DOMAIN + canonical_json_bytes({"binding": binding, "header": header})
     key = grant._derive_record(grant.active, salt, aad, writing=True)
     nonce, ciphertext = encrypt_message(key, plaintext, aad)
@@ -65,8 +72,13 @@ def _parse(blob):
     if type(blob) is not bytes or not 0 < len(blob) <= MAX_RECORD:
         raise ValueError
     row = strict_json_loads(blob)
-    if (set(row) != {"version", "key", "kind", "captured", "salt", "nonce", "ciphertext"}
-            or type(row["version"]) is not int or row["version"] != 1
+    fields = {"version", "key", "kind", "captured", "salt", "nonce", "ciphertext"}
+    if row["version"] == 2:
+        fields.add("origin")
+        if type(row["origin"]) is not str or len(row["origin"]) != 36:
+            raise ValueError
+    if (set(row) != fields
+            or type(row["version"]) is not int or row["version"] not in (1, 2)
             or type(row["captured"]) is not int or not 0 < row["captured"] <= int(time())
             or type(row["key"]) is not str or len(row["key"]) != 32
             or canonical_json_bytes(row) != blob):
@@ -108,7 +120,7 @@ def open_record(grant, message, blob):
         row = _parse(blob)
         if row["kind"] not in ("received", "sent"):
             raise ValueError
-        binding = _binding(grant, message, row["kind"])
+        binding = _binding(grant, message, row["kind"], row.get("origin"))
         value = _decrypt(grant, binding, row)
         return row["kind"], row["captured"], value
     except ArchiveExpired:

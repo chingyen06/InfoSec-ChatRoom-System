@@ -28,7 +28,7 @@ class GrantLedger:
         except sqlite3.Error:
             raise AuthorizationRequiredError("Recovery decision unavailable") from None
 
-    def register(self):
+    def register(self, on_register=None):
         def insert(db):
             db.execute("""CREATE TABLE IF NOT EXISTS recovery_grants (
                 request_id TEXT PRIMARY KEY NOT NULL, grant_id TEXT NOT NULL UNIQUE,
@@ -36,6 +36,8 @@ class GrantLedger:
                 state TEXT NOT NULL CHECK(state IN ('pending','authorized','consumed','closed')))""")
             db.execute("INSERT INTO recovery_grants VALUES (?,?,?,NULL,'pending')",
                        (self.request_id, self.grant_id, self.challenge_digest))
+            if on_register is not None:
+                on_register(db, self.request_id)
         self._write(insert)
 
     @property
