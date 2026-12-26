@@ -118,57 +118,35 @@ Sequence Number 範圍 1～2^64−1；Window Size 原型 64（允許 1～4096）
 | Ciphertext with tag | plaintext bytes + 16 | 4 × ceil((plaintext bytes + 16)/3) |
 | Fingerprint | 32-byte digest | 64 hex chars（原型不採 Base64） |
 
-**Phase 2 開發前準備事項 — Member 3**
-
-目前 Phase 1 的密碼學基礎模組已初步建立，包含 X25519、HKDF-SHA256、AES-256-GCM、Ed25519、Key Serialization、Fingerprint 及 Replay Protection。
-
-為了後續進行 E2EE 整合，希望各組員先完成以下項目：
-
-**Member 1（Backend & Database）**
-- 建立 Device 資料表及裝置註冊、公鑰查詢 API。
-- 建立能夠儲存加密訊息的資料結構。
-- WebSocket 支援結構化 JSON Payload。
-- 整理目前的 API 與 Database Schema 文件。
-- Server 不應取得明文訊息、私鑰或 Session Key。
-
-**Member 2（Client & Messaging）**
-- 將 UI、Messaging Service 與 WebSocket 通訊邏輯分離。
-- 建立 Device Initialization 流程。
-- 預留訊息加密及解密的呼叫介面。
-- 建立本地訊息儲存與安全異常處理框架。
-- 不需要自行實作密碼學演算法。
-
-**Member 4（Secure Recovery）**
-- 區分資料毀損與裝置／金鑰遺失兩種情境。
-- 優先建立 Backup Manager、Recovery Request Manager。
-- 建立資料回復生命週期及歷史訊息去重機制。
-- 預留 Recovery Authorization 與 Secure Key Transfer 介面。
-- 正式的備份加密、裝置授權及金鑰移轉將與 Member 3 共同開發。
-
-**Phase 3 開發前準備事項 — Member 3**
-
-目前 Phase 2 的 Secure Messaging Protocol 已初步完成，包含 Authenticated Key Exchange、Directional Session Keys、Mutual Key Confirmation、Replay Protection、Session Lifecycle Management 及 Messaging Adapter。
-
-為了後續進行 Device Identity & Trust Management，希望各組員先完成以下項目：
-
-**Member 1（Backend & Database）**
-- 修正 Sender Echo 與同帳號不同裝置的訊息轉送機制。
-- 完善 WebSocket 斷線、裝置離線及錯誤回應處理。
-- 確認 Session-based Message Storage 與冪等重送機制。
-- 更新相關 API 文件及整合測試。
-
-**Member 2（Client & Messaging）**
-- 完成 REST API 與 WebSocket Transport。
-- 串接 `MessagingAdapter`，完成金鑰協商及訊息加解密流程。
-- 完善 Device Initialization 與 Session Lifecycle 管理。
-- 更新本地資料庫，支援 Session ID 與完整加密封包。
-- 完成 Outbox、訊息重送、Sender Echo 比對及安全異常處理。
-- 完成 Client 與 Backend 的實際通訊測試。
-
-**Member 4（Secure Recovery）**
-- 確保 Backup、Recovery、Sync 支援 Version 2 加密封包。
-- 完整保留加密封包的安全關鍵欄位。
-- 完善歷史訊息去重及安全欄位衝突偵測機制。
-- 與 Member 2 確認本地資料庫及 MessageRepository 整合介面。
-- 維持未經授權的跨裝置恢復拒絕機制。
-- 正式裝置授權、安全金鑰儲存及金鑰移轉將於後續階段與 Member 3 共同開發。
+# 最後收尾確認
+Member 1 — Server & Database
+- [ ] 確認 Secure Message v2 的 REST API、WebSocket 路由及資料庫欄位整合。
+- [ ] 驗證裝置認證、裝置撤銷及未授權連線拒絕機制。
+- [ ] 驗證 Recovery Relay 的存取權限、授權期限、取消及重複請求處理。
+- [ ] 確認 Server、Database 及 Log 不保存正式 E2EE 訊息明文或私密金鑰。
+- [ ] 與 Member 2 確認是否停用舊版 v1 明文通訊模式。
+- [ ] 執行完整 Backend 與 Database 測試。
+Member 2 — Client Application
+- [ ] 確認正式 Application 使用 Member 3 提供的 Cryptography、Device 及 Backup Provider。
+- [ ] 驗證裝置註冊、雙指紋確認、Key Exchange、加密通訊及重新連線流程。
+- [ ] 確認未信任、已撤銷或未完成認證的裝置無法進行安全通訊。
+- [ ] 驗證 Backup、Archive Key 管理及歷史訊息顯示功能。
+- [ ] Review 最新新增的跨裝置復原 UI 與 Application 整合。
+- [ ] 驗證跨裝置復原、使用者核准、預覽、還原及取消操作。
+- [ ] 確認 tests/device/desktop_live.py 實際執行通過。
+- [ ] 執行完整 Client 與 Backend 整合測試。
+Member 4 — Secure Data Recovery
+- [ ] 確認正式 Backup Key Provider 與 v2 Backup Envelope 相容。
+- [ ] 驗證同裝置資料復原及跨裝置資料復原流程。
+- [ ] 確認 Recovery Grant 的一次性授權、有效期限及範圍限制。
+- [ ] 驗證資料去重、交易原子性、衝突處理及失敗 Rollback。
+- [ ] 確認 Archive 歷史訊息的 30 天保存政策及授權範圍。
+- [ ] 確認復原過程不還原舊 Session Key、Replay State 或 Outbox。
+- [ ] 與 Member 1 確認雲端備份及完整歷史同步是否納入最終交付範圍。
+- [ ] 執行完整 Recovery 與 Compatibility 測試。
+全組共同收尾事項
+- [ ] 確認各自負責模組的測試全部通過，提供測試結果。
+- [ ] Review Cryptography 分支的最終 Pull Request。
+- [ ] 統一 API、Database、Client、Cryptography 與 Recovery 說明文件。
+- [ ] 完成合併至 main 後的全系統整合測試。
+- [ ] 確認沒有未解決的重大安全漏洞。
