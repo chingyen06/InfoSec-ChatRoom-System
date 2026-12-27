@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +36,61 @@ class Device(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class DeviceChallenge(Base):
+    """裝置認證用的一次性 Challenge；綁定 Server、帳號、裝置與 WebSocket 連線。"""
+
+    __tablename__ = "device_challenges"
+    __table_args__ = (CheckConstraint("octet_length(challenge) = 32", name="ck_device_challenges_length"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    server_id: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("devices.id"), index=True)
+    connection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
+    challenge: Mapped[bytes] = mapped_column(LargeBinary)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RecoveryTransfer(Base):
+    """跨裝置備份移轉的授權與密文；結束後清除內容，只保留狀態。"""
+
+    __tablename__ = "recovery_transfers"
+    __table_args__ = (
+        CheckConstraint(
+            "CASE WHEN status = 'active' THEN num_nulls(\"grant\", packet, snapshot) = 0 "
+            "ELSE num_nonnulls(\"grant\", packet, snapshot) = 0 END",
+            name="ck_recovery_transfers_content",
+        ),
+    )
+
+    grant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    source_device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("devices.id"), index=True)
+    target_device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("devices.id"), index=True)
+    grant_digest: Mapped[str] = mapped_column(String(64))
+    content_digest: Mapped[str] = mapped_column(String(64))
+    size: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    grant: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True, deferred_group="content")
+    packet: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True, deferred_group="content")
+    snapshot: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True, deferred_group="content")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RecoveryCancellation(Base):
+    """上傳前就取消的授權；只對取消裝置參與的授權生效。"""
+
+    __tablename__ = "recovery_cancellations"
+
+    grant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("devices.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
@@ -61,3 +116,4 @@ class Message(Base):
     sequence: Mapped[int | None] = mapped_column(Numeric(20, 0), nullable=True)
     signature: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

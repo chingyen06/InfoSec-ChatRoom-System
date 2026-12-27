@@ -1,0 +1,25 @@
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv python3-tk ca-certificates xvfb x11-utils fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/client-env
+ENV PATH="/opt/client-env/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY client/requirements.txt /opt/requirements/client.txt
+COPY server/requirements.txt /opt/requirements/server.txt
+COPY tests/server/requirements.txt /opt/requirements/tests.txt
+COPY client/requirements-member2-formal.lock /opt/requirements/constraints.txt
+RUN python -m pip install --no-cache-dir -r /opt/requirements/client.txt \
+    -r /opt/requirements/server.txt -r /opt/requirements/tests.txt -c /opt/requirements/constraints.txt \
+    && python -m pip freeze > /opt/requirements/resolved.txt
+COPY client/ /app/client/
+COPY server/ /app/server/
+COPY tests/ /app/tests/
+ARG M2_FORMAL_REVISION
+LABEL org.opencontainers.image.revision="${M2_FORMAL_REVISION}"
+ENV PYTHONPATH=/app/server:/app DISPLAY=:97 M2_FORMAL_REVISION=${M2_FORMAL_REVISION}
+RUN install -d -o 70 -g 70 -m 0700 /evidence \
+    && install -d -m 1777 /tmp/.X11-unix
+USER 70:70
+ENTRYPOINT ["python", "-m", "client.container.verify_formal_backend"]

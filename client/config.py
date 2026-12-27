@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -55,8 +56,17 @@ class ClientSettings:
     ws_url: str
     data_dir: Path
     log_level: str = "INFO"
+    device_setup_timeout: float | None = None
 
     def __post_init__(self) -> None:
+        try:
+            valid_setup = (self.device_setup_timeout is None or
+                type(self.device_setup_timeout) in (int, float) and math.isfinite(self.device_setup_timeout)
+                and 0 < self.device_setup_timeout <= 300)
+        except OverflowError:
+            valid_setup = False
+        if not valid_setup:
+            raise ConfigurationError("Device connection setup limit is invalid")
         object.__setattr__(self, "rest_url", _endpoint(self.rest_url, "REST URL", {"http", "https"}, base=True))
         object.__setattr__(self, "ws_url", _endpoint(self.ws_url, "WebSocket URL", {"ws", "wss"}))
         level = self.log_level.upper()

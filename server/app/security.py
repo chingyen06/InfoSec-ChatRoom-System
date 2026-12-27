@@ -28,7 +28,8 @@ class TokenService:
         self._expire = timedelta(minutes=expire_minutes)
 
     def create(self, user_id: uuid.UUID) -> str:
-        payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + self._expire}
+        """`jti` 讓每次登入的 token 都不同，Server 才能以 token 區分裝置連線。"""
+        payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + self._expire, "jti": uuid.uuid4().hex}
         return jwt.encode(payload, self._secret, algorithm=self.ALGORITHM)
 
     def decode(self, token: str) -> uuid.UUID | None:

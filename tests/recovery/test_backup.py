@@ -34,6 +34,23 @@ from client.recovery.models import (
 from tests.recovery.conftest import make_message
 
 
+def test_cancel_after_staging_keeps_previous_backup(tmp_path: Path) -> None:
+    target = tmp_path / "history.enc"
+    target.write_bytes(b"previous")
+    staged = []
+
+    def revoked():
+        staged.extend(path.read_bytes() for path in tmp_path.glob(".backup_tmp_*"))
+        raise BackupKeyError("Authorization expired")
+
+    storage = LocalFileBackupStorage(tmp_path, commit_guard=revoked)
+    with pytest.raises(BackupStorageError):
+        storage.write_atomic("history.enc", b"pending")
+    assert staged == [b"pending"]
+    assert target.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_backup_creates_versioned_encrypted_envelope_with_fresh_nonces(
     tmp_path: Path,
     alice_account: AccountContext,

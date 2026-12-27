@@ -5,15 +5,16 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from client.domain.context import AccountScopeError, normalize_uuid
+from client.domain.message_metadata import MessageMetadataError, normalize_session_id, utc_microseconds
 
 MESSAGE_FIELDS = frozenset({
     "id", "type", "version", "sender_id", "recipient_id", "sender_device_id",
     "recipient_device_id", "ciphertext", "nonce", "sequence", "signature", "created_at",
 })
+OPTIONAL_MESSAGE_FIELDS = frozenset({"session_id"})
 MAX_SEQUENCE = 2**64 - 1
 
 
@@ -52,7 +53,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _validate_message(payload: Any) -> None:
+def _validate_message(payload: Any) -> tuple[str | None, int]:
     if type(payload) is not dict or not MESSAGE_FIELDS.issubset(payload):
         raise EnvelopeValidationError("MessageOut fields are missing or invalid")
     for name in ("id", "sender_id", "recipient_id", "sender_device_id", "recipient_device_id"):
@@ -75,13 +76,9 @@ def _validate_message(payload: Any) -> None:
     if sequence is not None and (type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE):
         raise EnvelopeValidationError("Message sequence must be null or an integer in the unsigned 64-bit range")
     try:
-        if type(payload["created_at"]) is not str:
-            raise ValueError
-        timestamp = datetime.fromisoformat(payload["created_at"].replace("Z", "+00:00"))
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise ValueError
-    except ValueError:
-        raise EnvelopeValidationError("Message created_at must include an ISO 8601 timezone") from None
+        return normalize_session_id(payload.get("session_id")), utc_microseconds(payload["created_at"])
+    except MessageMetadataError as error:
+        raise EnvelopeValidationError(str(error)) from None
 
 
 @dataclass(frozen=True, repr=False)
@@ -90,6 +87,8 @@ class MessageEnvelope:
 
     Preserve the original JSON values, including timestamp spelling and unknown
     fields. Canonical UUIDs are exposed separately for local keys and routing.
+    session_id is optional for legacy records; created_at_us is an integer UTC
+    sort key. Neither derived value rewrites the original JSON snapshot.
     This structural validation does not verify signatures, tags or sender trust.
     """
 
@@ -97,6 +96,8 @@ class MessageEnvelope:
     id: str = field(init=False)
     sender_id: str = field(init=False)
     recipient_id: str = field(init=False)
+    session_id: str | None = field(init=False)
+    created_at_us: int = field(init=False)
 
     def __post_init__(self) -> None:
         try:
@@ -105,8 +106,10 @@ class MessageEnvelope:
             payload = json.loads(self.raw_json, object_pairs_hook=_unique_object)
         except (ValueError, TypeError, RecursionError):
             raise EnvelopeValidationError("Message JSON is invalid or has duplicate object keys") from None
-        _validate_message(payload)
+        session_id, created_at_us = _validate_message(payload)
         object.__setattr__(self, "raw_json", json_text(payload))
+        object.__setattr__(self, "session_id", session_id)
+        object.__setattr__(self, "created_at_us", created_at_us)
         for name in ("id", "sender_id", "recipient_id"):
             object.__setattr__(self, name, normalize_uuid(payload[name]))
 
@@ -121,7 +124,10 @@ class MessageEnvelope:
 
     def extensions(self) -> dict[str, Any]:
         """Unknown top-level fields, without flattening a nested extensions key."""
-        return {key: value for key, value in self.to_message_out().items() if key not in MESSAGE_FIELDS}
+        return {
+            key: value for key, value in self.to_message_out().items()
+            if key not in MESSAGE_FIELDS | OPTIONAL_MESSAGE_FIELDS
+        }
 
     def differing_fields(self, other: MessageEnvelope) -> tuple[str, ...]:
         """Compare every field without changing either stored snapshot.
@@ -135,20 +141,21 @@ class MessageEnvelope:
         identifiers = {"id", "sender_id", "recipient_id", "sender_device_id", "recipient_device_id"}
         differences: set[str] = set()
         for name in left.keys() | right.keys():
-            if name not in left or name not in right:
+            if name == "session_id":
+                # A missing legacy field and explicit null represent the same metadata.
+                different = self.session_id != other.session_id
+            elif name not in left or name not in right:
                 different = True
             elif name in identifiers:
                 first = normalize_uuid(left[name]) if left[name] is not None else None
                 second = normalize_uuid(right[name]) if right[name] is not None else None
                 different = first != second
             elif name == "created_at":
-                first = datetime.fromisoformat(left[name].replace("Z", "+00:00"))
-                second = datetime.fromisoformat(right[name].replace("Z", "+00:00"))
-                different = first != second
+                different = self.created_at_us != other.created_at_us
             else:
                 different = json_text(left[name]) != json_text(right[name])
             if different:
-                differences.add(name if name in MESSAGE_FIELDS else "extensions")
+                differences.add(name if name in MESSAGE_FIELDS | OPTIONAL_MESSAGE_FIELDS else "extensions")
         return tuple(sorted(differences))
 
     def peer_for(self, account_id: str) -> str:

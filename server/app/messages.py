@@ -5,7 +5,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Message
+from app.models import Message, utcnow
 from app.routing import RouteValidator, ServiceError
 from app.schemas import PROTOCOL_VERSION, MessageSend
 
@@ -53,6 +53,11 @@ class MessageService:
         self._session.refresh(message)
         return SaveResult(message, created=True)
 
+    def mark_delivered(self, message_id: uuid.UUID) -> None:
+        """記錄訊息已寫入收件端連線，之後的重送不再轉送。"""
+        self._session.get(Message, message_id).delivered_at = utcnow()
+        self._session.commit()
+
     def history(
         self,
         user_id: uuid.UUID,
@@ -77,23 +82,11 @@ class MessageService:
         return list(reversed(self._session.scalars(query).all()))
 
     def _validate_route(self, sender_id: uuid.UUID, sender_device_id: uuid.UUID | None, body: MessageSend) -> None:
-        self._routes.require_recipient(body.recipient_id)
         if body.version < PROTOCOL_VERSION:
-            self._reject_plaintext_downgrade(sender_id, sender_device_id, body.recipient_id)
-            return
+            raise ServiceError("downgrade_rejected", "plaintext messages are not accepted")
+        self._routes.require_recipient(body.recipient_id)
         self._routes.require_sender_device(sender_id, sender_device_id)
         self._routes.require_recipient_device(body.recipient_id, body.recipient_device_id)
-
-    def _reject_plaintext_downgrade(
-        self, sender_id: uuid.UUID, sender_device_id: uuid.UUID | None, recipient_id: uuid.UUID
-    ) -> None:
-        """已註冊裝置的使用者之間只能使用端對端加密，明文僅保留給尚未註冊裝置的 Phase 1 帳號。"""
-        if (
-            sender_device_id is not None
-            or self._routes.has_active_device(sender_id)
-            or self._routes.has_active_device(recipient_id)
-        ):
-            raise ServiceError("downgrade_rejected", "plaintext messages are not allowed between encrypted devices")
 
     def _find_same_slot(self, sender_device_id: uuid.UUID | None, body: MessageSend) -> Message | None:
         if sender_device_id is None or body.session_id is None or body.sequence is None:

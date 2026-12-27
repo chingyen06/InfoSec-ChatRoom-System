@@ -1,22 +1,33 @@
+import logging
 import uuid
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from starlette.websockets import WebSocketState
 
 from app.auth import get_current_user, token_service
+from app.connection_auth import DeviceAuthenticator
 from app.connections import WS_DEVICE_REVOKED, manager
 from app.database import database
 from app.devices import DeviceService
+from app.frames import error_frame, ws_frame
 from app.key_exchange import KeyExchangeRelay, RelayTarget, handshake_registry
 from app.messages import MessageService, SaveResult
 from app.models import User
 from app.routing import ServiceError
-from app.schemas import FRAME_VERSION, KeyExchangeSend, MessageOut, MessageSend, WsFrame
+from app.schemas import (
+    KeyExchangeSend,
+    MessageOut,
+    MessageSend,
+    WsFrame,
+)
 from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
+logger = logging.getLogger(__name__)
 
 WS_UNAUTHORIZED = 4401
 
@@ -40,14 +51,6 @@ def get_history(
     return MessageService(session).history(user.id, peer_id, device_id, type, session_id)
 
 
-def _frame(frame_type: str, data: dict) -> dict:
-    return {"v": FRAME_VERSION, "type": frame_type, "data": data}
-
-
-def _error(code: str, detail: str) -> dict:
-    return {"v": FRAME_VERSION, "type": "error", "code": code, "detail": detail}
-
-
 def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     raw = strict_json_loads(raw_text)
     if not isinstance(raw, dict):
@@ -60,20 +63,28 @@ def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     return MessageSend.model_validate(frame.data)
 
 
-def _open_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
+def _is_active_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
     with database.session_factory() as session:
-        service = DeviceService(session)
-        device = service.get_active_of_user(device_id, user_id)
-        if not device:
-            return False
-        service.touch(device)
-        return True
+        return DeviceService(session).get_active_of_user(device_id, user_id) is not None
 
 
-def _store_message(sender_id: uuid.UUID, sender_device_id: uuid.UUID | None, body: MessageSend) -> tuple[dict, bool]:
+@dataclass(frozen=True)
+class StoredMessage:
+    id: uuid.UUID
+    payload: dict
+    pending: bool
+
+
+def _store_message(sender_id: uuid.UUID, sender_device_id: uuid.UUID | None, body: MessageSend) -> StoredMessage:
     with database.session_factory() as session:
         result: SaveResult = MessageService(session).save(sender_id, sender_device_id, body)
-        return MessageOut.model_validate(result.message).model_dump(mode="json"), result.created
+        payload = MessageOut.model_validate(result.message).model_dump(mode="json")
+        return StoredMessage(result.message.id, payload, result.message.delivered_at is None)
+
+
+def _mark_delivered(message_id: uuid.UUID) -> None:
+    with database.session_factory() as session:
+        MessageService(session).mark_delivered(message_id)
 
 
 def _authorize_key_exchange(
@@ -91,11 +102,22 @@ class ConnectionHandler:
         self._user_id = user_id
         self._device_id = device_id
 
-    async def handle(self, raw_text: str) -> None:
+    async def serve(self) -> None:
+        """讀取 frame 直到任一端關閉連線。"""
+        while self._websocket.application_state == WebSocketState.CONNECTED:
+            event = await self._websocket.receive()
+            if event["type"] == "websocket.disconnect":
+                return
+            await self.handle(event.get("text"))
+
+    async def handle(self, raw_text: str | None) -> None:
+        """處理單一 frame（None 代表 binary frame）；任何失敗都以 error frame 回報，不中斷連線。"""
         try:
+            if raw_text is None:
+                raise ValueError("binary frames are not supported")
             body = _parse_frame(raw_text)
-        except (ValueError, ValidationError):
-            await self._websocket.send_json(_error("invalid_message", "invalid message"))
+        except (ValueError, ValidationError, RecursionError):
+            await self._websocket.send_json(error_frame("invalid_message", "invalid message"))
             return
         try:
             if isinstance(body, KeyExchangeSend):
@@ -103,21 +125,34 @@ class ConnectionHandler:
             else:
                 await self._deliver_message(body)
         except ServiceError as error:
-            await self._websocket.send_json(_error(error.code, error.detail))
+            await self._websocket.send_json(error_frame(error.code, error.detail))
+        except WebSocketDisconnect:
+            raise
+        except Exception as error:
+            # 例外訊息可能含封包內容，只記錄型別
+            logger.error("frame handling failed: %s", type(error).__name__)
+            await self._websocket.send_json(error_frame("server_error", "temporary server error, retry later"))
 
     async def _deliver_message(self, body: MessageSend) -> None:
-        payload, created = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
-        frame = _frame("message", payload)
-        if not created:
-            await self._websocket.send_json(frame)
-            return
-        await manager.send_to_user(body.recipient_id, frame, body.recipient_device_id)
-        if body.recipient_id != self._user_id:
-            await manager.send_to_user(self._user_id, frame)
+        stored = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
+        frame = ws_frame("message", stored.payload)
+        if stored.pending and await manager.send_to_user(body.recipient_id, frame, body.recipient_device_id):
+            await run_in_threadpool(_mark_delivered, stored.id)
+        await self._echo(body, frame, stored.pending)
+
+    async def _echo(self, body: MessageSend, frame: dict, forwarded: bool) -> None:
+        """只回給傳送裝置，同帳號的其他裝置沒有該 Session。"""
+        already_received = (
+            forwarded
+            and body.recipient_id == self._user_id
+            and body.recipient_device_id == self._device_id
+        )
+        if not already_received:
+            await manager.send_to_user(self._user_id, frame, self._device_id)
 
     async def _relay_key_exchange(self, body: KeyExchangeSend) -> None:
         target = await run_in_threadpool(_authorize_key_exchange, self._user_id, self._device_id, body)
-        frame = _frame(
+        frame = ws_frame(
             "key_exchange",
             {
                 "sender_id": str(self._user_id),
@@ -130,7 +165,7 @@ class ConnectionHandler:
         if not await manager.send_to_user(target.recipient_id, frame, target.recipient_device_id):
             raise ServiceError("device_offline", "recipient device is not connected")
         await self._websocket.send_json(
-            _frame("key_exchange_ack", {"session_id": str(target.session_id), "payload_type": target.payload_type})
+            ws_frame("key_exchange_ack", {"session_id": str(target.session_id), "payload_type": target.payload_type})
         )
 
 
@@ -140,16 +175,20 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     if not user_id:
         await websocket.close(code=WS_UNAUTHORIZED)
         return
-    if device_id is not None and not await run_in_threadpool(_open_device, user_id, device_id):
+    if device_id is not None and not await run_in_threadpool(_is_active_device, user_id, device_id):
         await websocket.close(code=WS_DEVICE_REVOKED)
         return
 
     await websocket.accept()
-    manager.add(user_id, websocket, device_id)
     handler = ConnectionHandler(websocket, user_id, device_id)
     try:
-        while True:
-            await handler.handle(await websocket.receive_text())
+        if device_id is None:
+            manager.add(user_id, websocket)  # 沒有裝置身分，送出的 frame 一律被拒絕
+        else:
+            manager.add_pending(user_id, websocket, device_id, token)
+            if not await DeviceAuthenticator(websocket, user_id, device_id).run():
+                return
+        await handler.serve()
     except WebSocketDisconnect:
         pass
     finally:

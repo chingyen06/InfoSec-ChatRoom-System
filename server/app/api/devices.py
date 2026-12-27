@@ -7,6 +7,7 @@ from app.auth import AuthService, get_auth_service, get_current_user
 from app.connections import manager
 from app.devices import DeviceService, get_device_service
 from app.models import User
+from app.recovery_transfers import RecoveryNotifier
 from app.schemas import DeviceOut, DevicePublicOut, DeviceRegister
 
 router = APIRouter(tags=["devices"])
@@ -81,6 +82,7 @@ async def revoke_device(
     user: User = Depends(get_current_user),
     service: DeviceService = Depends(get_device_service),
 ):
-    device = await run_in_threadpool(service.revoke, user, device_id)
-    await manager.close_device(device.id)
-    return device
+    result = await run_in_threadpool(service.revoke, user, device_id)
+    await RecoveryNotifier(manager).notify(result.closed_transfers)
+    await manager.close_device(result.device.id)
+    return result.device

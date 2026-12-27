@@ -14,9 +14,30 @@ from client.recovery.models import (
     RemoteMessagePage,
     SyncCheckpoint,
     SyncResult,
+    canonical_json_str,
     normalize_uuid,
     utcnow,
 )
+
+
+_PROTECTED_EXTENSIONS = frozenset({
+    "version", "type", "session_id", "sequence", "signature", "sender_device_id", "recipient_device_id",
+})
+_P2_ENVELOPE = "infosec-chatroom/p2-envelope"
+
+
+def _metadata_only_drift(local: MessageRecord, remote: MessageRecord) -> bool:
+    # The P2 adapter must validate the complete scoped envelope and its namespace.
+    if _P2_ENVELOPE in local.extensions or _P2_ENVELOPE in remote.extensions:
+        return False
+
+    def protected(record: MessageRecord) -> str:
+        # Preserve missing vs null and JSON type differences such as 1 vs true.
+        return canonical_json_str({
+            key: record.extensions[key] for key in _PROTECTED_EXTENSIONS if key in record.extensions
+        })
+
+    return protected(local) == protected(remote)
 
 
 class SyncManager:
@@ -170,6 +191,7 @@ class SyncManager:
                 local is not None
                 and msg.id not in self_inconsistent
                 and local.differing_fields(msg) == ("extensions",)
+                and _metadata_only_drift(local, msg)
             ):
                 reconciled.append(local)
                 divergent[msg.id] = None

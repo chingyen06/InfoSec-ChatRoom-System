@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from client.recovery.models import (
+    AccountContext,
     AuthorizationDecision,
     BatchImportResult,
     MessageRecord,
@@ -93,6 +94,19 @@ class BackupKeyProvider(Protocol):
         ...
 
 
+class ScopedBackupKeyProvider(BackupKeyProvider, Protocol):
+    """Formal v2 keys bind the local context and the operation before any key lookup."""
+
+    def backup_scope(self, account: AccountContext, *, restore: bool) -> str: ...
+
+    def check_current(self) -> None: ...
+
+
+def backup_scope(provider: BackupKeyProvider, account: AccountContext, *, restore: bool) -> str | None:
+    method = getattr(provider, "backup_scope", None)
+    return None if method is None else method(account, restore=restore)
+
+
 @runtime_checkable
 class RemoteMessageSource(Protocol):
     """P1 remote history source contract for incremental synchronization."""
@@ -123,3 +137,8 @@ class RecoveryAuthorizer(Protocol):
     ) -> AuthorizationDecision:
         """Verify cross-device recovery authorization and return an AuthorizationDecision."""
         ...
+
+    def restore_authorized(self, request: RecoveryRequest, account: AccountContext,
+                           recovery_manager, *, dry_run: bool): ...
+
+    def invalidate_request(self, request: RecoveryRequest) -> None: ...

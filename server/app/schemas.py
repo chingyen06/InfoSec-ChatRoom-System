@@ -75,12 +75,24 @@ class DeviceOut(DevicePublicOut):
     last_seen_at: datetime | None
 
 
+class RecoveryDelivery(BaseModel):
+    """Member 3 `Delivery`；欄位皆為標準 Base64，Server 只驗證簽章與摘要，不解密。"""
+
+    grant: str = Field(description="雙方簽署的授權，解碼後最多 16 KiB")
+    packet: str = Field(description="HPKE 加密金鑰封裝，解碼後最多 16 KiB")
+    snapshot: str = Field(description="加密備份，解碼後最多 10 MiB")
+
+
+class RecoveryReceipt(BaseModel):
+    ref: str = Field(description="grant 原始 bytes 的 SHA-256 hex")
+
+
 class MessageSend(BaseModel):
     """`message` frame 的 data；傳送者身分由連線提供，不接受 sender 欄位。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    version: StrictInt = Field(default=1, ge=1, le=PROTOCOL_VERSION, description="1：Phase 1 明文，2：端對端加密信封")
+    version: StrictInt = Field(default=1, ge=1, le=PROTOCOL_VERSION, description="2：端對端加密信封；1（明文）已停用，回 `downgrade_rejected`")
     session_id: UUIDv4 | None = Field(default=None, description="version 2 必填，正規格式的 UUIDv4")
     recipient_id: CanonicalUUID
     recipient_device_id: CanonicalUUID | None = None
@@ -199,3 +211,25 @@ class WsFrame(BaseModel):
     v: StrictInt = Field(ge=FRAME_VERSION, le=FRAME_VERSION)
     type: Literal["message", "key_exchange"]
     data: dict
+
+
+class AuthProofData(BaseModel):
+    """`auth_proof` frame 的 data；綁定欄位一律由 Server 端紀錄決定，Client 只回傳 challenge_id 與簽章。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: UUIDv4
+    signature: StrictStr = Field(description="Ed25519 簽章，64 bytes 的標準 Base64")
+
+    @model_validator(mode="after")
+    def _check_signature(self) -> "AuthProofData":
+        check_base64_length(self.signature, "signature", SIGNATURE_BYTES)
+        return self
+
+
+class AuthProofFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    v: StrictInt = Field(ge=FRAME_VERSION, le=FRAME_VERSION)
+    type: Literal["auth_proof"]
+    data: AuthProofData

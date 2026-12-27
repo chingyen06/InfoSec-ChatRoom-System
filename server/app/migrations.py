@@ -44,7 +44,15 @@ class AddMessageSessionId(Migration):
         )
 
 
-MIGRATIONS: tuple[Migration, ...] = (AddMessageSessionId(),)
+class AddMessageDeliveredAt(Migration):
+    version = 2
+    description = "messages.delivered_at"
+
+    def apply(self, connection: Connection) -> None:
+        connection.execute(text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ"))
+
+
+MIGRATIONS: tuple[Migration, ...] = (AddMessageSessionId(), AddMessageDeliveredAt())
 
 
 class SchemaMigrator:

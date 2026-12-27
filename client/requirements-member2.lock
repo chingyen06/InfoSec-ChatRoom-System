@@ -1,0 +1,10 @@
+# Container constraints resolved for Python 3.12; install with requirements-member2.txt.
+cffi==2.1.1
+cryptography==49.0.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+pycparser==3.12
+Pygments==2.21.0
+pytest==9.2.0
+websockets==14.2

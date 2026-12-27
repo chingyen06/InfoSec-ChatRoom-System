@@ -18,6 +18,18 @@ class MessageStorageError(LocalDatabaseError):
     """Message persistence failed; no SQL, paths or payload values included."""
 
 
+def restore_message(scope: AccountScope, message_id: str, raw_json: str) -> MessageEnvelope:
+    """Validate an archived envelope against its local key and owning account."""
+    try:
+        envelope = MessageEnvelope(raw_json)
+        envelope.peer_for(scope.account_id)
+        if envelope.id != message_id:
+            raise EnvelopeValidationError("Stored message identifier does not match")
+    except (EnvelopeValidationError, AccountScopeError):
+        raise MessageStorageError("Stored message is invalid for the selected local account") from None
+    return envelope
+
+
 @dataclass(frozen=True)
 class MessageConflict:
     message_id: str
@@ -156,8 +168,9 @@ class MessageRepository:
             INSERT INTO envelopes (
                 server_url, account_id, message_id, peer_id, type, version,
                 sender_id, recipient_id, sender_device_id, recipient_device_id,
-                ciphertext, nonce, sequence, signature, created_at, extensions_json, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ciphertext, nonce, sequence, signature, created_at, extensions_json, raw_json,
+                session_id, created_at_us
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 *scope, envelope.id, peer_id, payload["type"], payload["version"],
@@ -167,12 +180,35 @@ class MessageRepository:
                 payload["ciphertext"], payload["nonce"],
                 str(payload["sequence"]) if payload["sequence"] is not None else None,
                 payload["signature"], payload["created_at"], json_text(envelope.extensions()), envelope.raw_json,
+                envelope.session_id, envelope.created_at_us,
             ),
         )
         connection.execute(
             "INSERT INTO message_states (server_url, account_id, message_id) VALUES (?, ?, ?)",
             (*scope, envelope.id),
         )
+
+    def save_message_in_transaction(self, connection: sqlite3.Connection, message: MessageEnvelope) -> bool:
+        """Join the caller's transaction for an atomic envelope + Outbox commit.
+
+        Does not commit/rollback/close the connection. Preserve the same complete
+        conflict checks and insertion behavior as batch import, including read
+        and crypto state for an already archived envelope. True means inserted.
+        """
+        if not connection.in_transaction:
+            raise MessageStorageError("An active local transaction is required")
+        envelope = message if isinstance(message, MessageEnvelope) else MessageEnvelope.from_message_out(message)
+        envelope.peer_for(self.scope.account_id)
+        row = connection.execute("SELECT raw_json FROM envelopes WHERE server_url=? AND account_id=? AND message_id=?",
+                                 (self.scope.server_url, self.scope.account_id, envelope.id)).fetchone()
+        if row is not None:
+            stored = self._decode_stored(row[0], envelope.id)
+            differences = stored.differing_fields(envelope)
+            if differences:
+                raise MessageConflictError((MessageConflict(envelope.id, differences),))
+            return False
+        self._insert_message(connection, envelope)
+        return True
 
     def get_message(self, message_id: str) -> MessageEnvelope | None:
         message_id = normalize_uuid(message_id)
@@ -189,11 +225,4 @@ class MessageRepository:
         return self._decode_stored(row["raw_json"], message_id)
 
     def _decode_stored(self, raw_json: str, message_id: str) -> MessageEnvelope:
-        try:
-            envelope = MessageEnvelope(raw_json)
-            envelope.peer_for(self.scope.account_id)
-            if envelope.id != message_id:
-                raise EnvelopeValidationError("Stored message identifier does not match")
-        except (EnvelopeValidationError, AccountScopeError):
-            raise MessageStorageError("Stored message is invalid for the selected local account") from None
-        return envelope
+        return restore_message(self.scope, message_id, raw_json)

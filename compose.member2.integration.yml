@@ -1,0 +1,54 @@
+# Independent acceptance stack: no personal .env, published ports or shared data.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: m2_acceptance
+      POSTGRES_PASSWORD: disposable-integration-password
+      POSTGRES_DB: m2_acceptance
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U m2_acceptance -d m2_acceptance]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  server:
+    build:
+      context: ${M2_BACKEND_SOURCE:?Run client/container/verify-backend.ps1}
+    command: [uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --log-level, warning, --no-access-log]
+    environment:
+      POSTGRES_USER: m2_acceptance
+      POSTGRES_PASSWORD: disposable-integration-password
+      POSTGRES_DB: m2_acceptance
+      POSTGRES_HOST: db
+      JWT_SECRET: disposable-m2-acceptance-secret-never-use-for-real-data
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/db', timeout=3).close()"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+  acceptance:
+    image: infosec-member2:local
+    build:
+      context: .
+      dockerfile: client/Dockerfile.member2
+    entrypoint: [python, -m, client.container.verify_backend]
+    environment:
+      RUN_BACKEND_INTEGRATION: "1"
+      TEST_BACKEND_HTTP_URL: http://server:8000
+      TEST_BACKEND_WS_URL: ws://server:8000
+      M2_BACKEND_REF: ${M2_BACKEND_REF:?Backend source label required}
+      M2_BACKEND_REVISION: ${M2_BACKEND_REVISION:?Backend commit required}
+    depends_on:
+      server:
+        condition: service_healthy
+    tmpfs:
+      - /data/client:uid=10001,gid=10001,mode=0700
+
+networks:
+  default:
+    internal: true
