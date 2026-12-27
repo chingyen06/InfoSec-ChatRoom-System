@@ -4,7 +4,7 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 
 ## 認證
 
-登入後取得 JWT（預設 60 分鐘有效），需認證的端點帶入 `Authorization: Bearer <token>`。WebSocket 以 query 帶入 `?token=<token>`。
+登入後取得 JWT（預設 60 分鐘有效），需認證的端點帶入 `Authorization: Bearer <token>`。WebSocket 以 query 帶入 `?token=<token>`，Server Log 會將其遮蔽為 `[REDACTED]`。
 
 錯誤回應格式：`{"detail": "<訊息>"}`。請求格式不符時回 422。
 
@@ -80,7 +80,7 @@ Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須�
 }
 ```
 
-`session_id`、`sender_device_id`、`recipient_device_id`、`sequence`、`signature` 在 `version` 1 為 `null`；`session_id` 在 migration 前的舊資料也為 `null`。欄位集合與 Member 3 `SecureMessageEnvelope.from_message_out` 相符（Header、Payload 欄位加上 `id`、`created_at`）。
+`version` 1 只存在於舊資料，其 `session_id`、`sender_device_id`、`recipient_device_id`、`sequence`、`signature` 為 `null`；`session_id` 在 migration 前的舊資料也為 `null`。欄位集合與 Member 3 `SecureMessageEnvelope.from_message_out` 相符（Header、Payload 欄位加上 `id`、`created_at`）。
 
 ### 歷史訊息
 
@@ -189,7 +189,7 @@ POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
 
 ### 裝置認證（Challenge-Response）
 
-帶 `device_id` 的連線在 WebSocket 建立後，必須用該裝置已登記的 Ed25519 私鑰證明身分，之後才能收發訊息與金鑰協商封包。每次連線（含重連）都要重新認證。不帶 `device_id` 的連線不做裝置認證，只能傳送 Phase 1 明文（有有效裝置的使用者仍會被 `downgrade_rejected`）。
+帶 `device_id` 的連線在 WebSocket 建立後，必須用該裝置已登記的 Ed25519 私鑰證明身分，之後才能收發訊息與金鑰協商封包。每次連線（含重連）都要重新認證。不帶 `device_id` 的連線不做裝置認證，不能傳送訊息與金鑰協商封包，也收不到轉送的內容。
 
 ```
 Client                                   Server
@@ -310,14 +310,9 @@ Client 傳送（即 Member 3 `SecureMessageEnvelope.to_send_frame()`）：
 }
 ```
 
-Server 儲存後推送 `{"v": 1, "type": "message", "data": <MessageOut>}`：指定 `recipient_device_id` 時只推給該裝置的連線，否則推給收件人所有連線。
+Server 儲存後推送 `{"v": 1, "type": "message", "data": <MessageOut>}`，只推給 `recipient_device_id` 指定裝置的連線。
 
-Sender Echo 是傳送者收到的同一份 `message` frame，代表 Server 已儲存（不代表收件端已收到），並提供 `id` 與 `created_at`：
-
-| 訊息 | Echo 對象 |
-|---|---|
-| `version` 2 | 僅傳送裝置的連線；同帳號的其他裝置沒有該 Session，不會收到 |
-| `version` 1 | 傳送者的所有連線 |
+Sender Echo 是傳送者收到的同一份 `message` frame，代表 Server 已儲存（不代表收件端已收到），並提供 `id` 與 `created_at`。Echo 只回給傳送裝置的連線；同帳號的其他裝置沒有該 Session，不會收到。
 
 傳給自己另一台裝置的訊息，收件裝置與傳送裝置各收到一次。收件裝置離線時訊息照常儲存並回 Echo，不回錯誤；收件端由 `GET /messages` 取得，或由傳送者以相同封包重送。
 
@@ -344,10 +339,7 @@ Sender Echo 是傳送者收到的同一份 `message` frame，代表 Server 已�
 
 「送達」指 frame 已寫入至少一條收件端連線，非端對端回條；收件端可能重複收到同一封包，須以重放視窗丟棄。
 
-明文（`version` 1）：Phase 1 的扁平格式 `{"recipient_id", "ciphertext", "nonce"}` 仍可使用，但不得帶 `session_id`、`recipient_device_id`、`sequence`、`signature`。以下情況回 `downgrade_rejected`，禁止降級為明文：
-
-- 連線帶有 `device_id`。
-- 傳送者或收件人任一方有有效裝置。
+Server 不接受明文訊息：`version` 1 或未帶 `version` 的訊息一律回 `downgrade_rejected`，不儲存也不轉送。
 
 ### 金鑰協商（`type: key_exchange`）
 
@@ -420,7 +412,7 @@ Client 傳送：
 | `device_revoked` | 傳送或收件裝置已撤銷 |
 | `device_required` | `version` 2 訊息或金鑰協商封包，但連線未帶 `device_id` |
 | `duplicate_sequence` | 相同裝置組合與 `session_id` 的 `sequence` 已用於內容不同的封包 |
-| `downgrade_rejected` | 已使用端對端加密的裝置或使用者嘗試傳送明文 |
+| `downgrade_rejected` | 傳送明文訊息（`version` 1），Server 不接受 |
 | `device_offline` | 金鑰協商的收件裝置未連線 |
 | `identity_mismatch` | 金鑰協商封包的身分或方向與連線、路由不符 |
 | `unknown_session` | `response` 或 `confirmation` 沒有對應的 `init` |
@@ -430,7 +422,7 @@ Client 傳送：
 
 ### Server 的信任邊界
 
-Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、訊息與握手的簽章驗證、指紋比對由 Client 負責。Server 只驗證裝置認證的 `auth_proof` 與備份移轉的授權、封裝簽章，用的都是裝置已登記的 Ed25519 公鑰，目的是確認裝置身分並拒絕無效上傳；備份移轉的金鑰封裝與備份只以密文保存，Server 沒有可解密的金鑰。這些驗證不代表 Server 背書公鑰的真實性（指紋仍須由 Client 以可信管道比對）。`version` 1 的 `ciphertext` 為明文，僅供 Phase 1 相容。
+Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 當作不透明資料儲存或轉發，只檢查格式與長度，不解密也不驗簽；不持有私鑰、Session Key 或明文。重放視窗、訊息與握手的簽章驗證、指紋比對由 Client 負責。Server 只驗證裝置認證的 `auth_proof` 與備份移轉的授權、封裝簽章，用的都是裝置已登記的 Ed25519 公鑰，目的是確認裝置身分並拒絕無效上傳；備份移轉的金鑰封裝與備份只以密文保存，Server 沒有可解密的金鑰。這些驗證不代表 Server 背書公鑰的真實性（指紋仍須由 Client 以可信管道比對）。`version` 1 為明文格式，已停用；升級前已儲存的舊訊息仍保留在資料庫。
 
 ## 資料表
 

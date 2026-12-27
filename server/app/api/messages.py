@@ -19,7 +19,6 @@ from app.messages import MessageService, SaveResult
 from app.models import User
 from app.routing import ServiceError
 from app.schemas import (
-    PROTOCOL_VERSION,
     KeyExchangeSend,
     MessageOut,
     MessageSend,
@@ -142,15 +141,14 @@ class ConnectionHandler:
         await self._echo(body, frame, stored.pending)
 
     async def _echo(self, body: MessageSend, frame: dict, forwarded: bool) -> None:
-        """加密訊息只回給傳送裝置，其他裝置沒有該 Session；明文回給傳送者所有連線。"""
-        device_id = self._device_id if body.version >= PROTOCOL_VERSION else None
+        """只回給傳送裝置，同帳號的其他裝置沒有該 Session。"""
         already_received = (
             forwarded
             and body.recipient_id == self._user_id
-            and body.recipient_device_id in (None, device_id)
+            and body.recipient_device_id == self._device_id
         )
         if not already_received:
-            await manager.send_to_user(self._user_id, frame, device_id)
+            await manager.send_to_user(self._user_id, frame, self._device_id)
 
     async def _relay_key_exchange(self, body: KeyExchangeSend) -> None:
         target = await run_in_threadpool(_authorize_key_exchange, self._user_id, self._device_id, body)
@@ -185,7 +183,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     handler = ConnectionHandler(websocket, user_id, device_id)
     try:
         if device_id is None:
-            manager.add(user_id, websocket)  # 僅限 Phase 1 明文；加密 frame 需要 device_id
+            manager.add(user_id, websocket)  # 沒有裝置身分，送出的 frame 一律被拒絕
         else:
             manager.add_pending(user_id, websocket, device_id, token)
             if not await DeviceAuthenticator(websocket, user_id, device_id).run():

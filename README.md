@@ -28,7 +28,7 @@ docker compose down
 docker compose down -v
 ```
 
-`down -v` 會一併刪除資料庫資料。資料表結構變更後須執行 `docker compose down -v` 重建，見 [docs/DATABASE.md](docs/DATABASE.md)。
+`down -v` 會一併刪除資料庫資料。Server 啟動時會自動升級資料表結構並保留既有資料，不需重建資料庫，見 [docs/DATABASE.md](docs/DATABASE.md)。
 
 ## 測試
 

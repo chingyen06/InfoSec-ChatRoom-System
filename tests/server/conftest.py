@@ -74,7 +74,7 @@ class Account:
 
     @contextmanager
     def ws(self, device_id: str | None = None):
-        """已完成裝置認證的連線；沒有 device_id 時為 Phase 1 明文連線。"""
+        """已完成裝置認證的連線；沒有 device_id 時不做裝置認證。"""
         with self.ws_raw(device_id) as websocket:
             if device_id in self.private_keys:
                 self.authenticate(websocket, device_id)

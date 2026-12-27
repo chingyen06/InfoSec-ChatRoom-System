@@ -268,7 +268,7 @@ def test_silent_client_is_disconnected_after_the_challenge_expires(make_account,
 
 
 def test_encrypted_frames_cannot_be_sent_over_a_plaintext_connection(make_account):
-    """沒帶 device_id 的連線不能繞過裝置認證去送加密封包或金鑰協商，也不能對已有裝置的帳號降級為明文。"""
+    """沒帶 device_id 的連線不能繞過裝置認證去送加密封包或金鑰協商，也不能降級為明文。"""
     alice, bob = make_account(), make_account()
     alice_device, bob_device = alice.register_device(), bob.register_device()
     with alice.ws_raw() as ws:
