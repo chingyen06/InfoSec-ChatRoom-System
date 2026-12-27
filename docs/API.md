@@ -13,6 +13,16 @@ token 在下列情況立即失效，REST 回 401，WebSocket 以 `4401` 拒絕�
 - 曾以該 token 完成裝置認證的任一裝置被撤銷。
 - 帳號撤銷任一裝置時，該 token 尚未完成過裝置認證。執行撤銷的 token 除外。
 
+token 失效時，以同一次登入開啟的其他 WebSocket 連線一併以 `4401` 關閉，包含以其他裝置認證的連線；被撤銷裝置的連線為 `4403`。撤銷前以該登入新增的裝置仍為 `active`，需另外撤銷。
+
+**延長登入**
+
+token 有效 60 分鐘（`JWT_EXPIRE_MINUTES`）。使用中的 Client 以 `POST /login/refresh` 取得新 token，聊天不因到期中斷：
+
+- 必須有以同一次登入完成裝置認證的 WebSocket 連線，否則回 403。裝置離線後，僅持有 token 者無法延長；裝置連線期間，持有同一次登入 token 者仍可延長，因此 token 外洩時應撤銷裝置。
+- 新 token 屬於同一次登入（`jti` 不變），撤銷裝置時一併失效；舊 token 在原期限前仍有效。
+- 從輸入密碼起算最長 720 分鐘（`LOGIN_MAX_MINUTES`），之後必須重新登入。
+
 `JWT_SECRET` 至少 32 字元且不可為範例值，否則 Server 拒絕啟動。
 
 ## 傳輸安全
@@ -29,6 +39,7 @@ token 在下列情況立即失效，REST 回 401，WebSocket 以 `4401` 拒絕�
 | GET | `/health/db` | 否 | 200 | 503 資料庫無法連線 |
 | POST | `/register` | 否 | 201 `UserOut` | 409 帳號已存在 |
 | POST | `/login` | 否 | 200 `TokenResponse` | 401 帳號或密碼錯誤 |
+| POST | `/login/refresh` | 需要，且裝置連線中 | 200 `TokenResponse` | 401 token 無效、403 沒有已認證的裝置連線 |
 | GET | `/users/{username}` | 是 | 200 `UserOut` | 401 token 無效、404 查無使用者 |
 | POST | `/devices` | 是 | 201 `DeviceOut` | 409 公鑰已註冊、422 公鑰格式錯誤 |
 | GET | `/devices` | 是 | 200 `DeviceOut[]`（自己的裝置，含已撤銷） | 401 |
@@ -53,8 +64,10 @@ token 在下列情況立即失效，REST 回 401，WebSocket 以 `4401` 拒絕�
 `TokenResponse`
 
 ```json
-{ "access_token": "<jwt>", "token_type": "bearer" }
+{ "access_token": "<jwt>", "token_type": "bearer", "expires_in": 3600 }
 ```
+
+`expires_in` 為 token 剩餘秒數。
 
 `UserOut`
 

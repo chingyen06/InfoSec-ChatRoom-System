@@ -10,7 +10,7 @@ from starlette.websockets import WebSocketState
 
 from app.auth import authenticate_token, get_current_user, token_service
 from app.connection_auth import DeviceAuthenticator
-from app.connections import WS_DEVICE_REVOKED, manager
+from app.connections import WS_DEVICE_REVOKED, WS_UNAUTHORIZED, manager
 from app.database import database
 from app.devices import DeviceService
 from app.frames import error_frame, ws_frame
@@ -28,8 +28,6 @@ from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
 logger = logging.getLogger(__name__)
-
-WS_UNAUTHORIZED = 4401
 
 
 @router.get(
@@ -106,8 +104,8 @@ class ConnectionHandler:
         """讀取 frame 直到任一端關閉連線。"""
         while self._websocket.application_state == WebSocketState.CONNECTED:
             event = await self._websocket.receive()
-            if event["type"] == "websocket.disconnect":
-                return
+            if event["type"] == "websocket.disconnect" or self._websocket.application_state != WebSocketState.CONNECTED:
+                return  # 等待期間連線已被撤銷流程關閉時，不再處理剛收到的 frame
             await self.handle(event.get("text"))
 
     async def handle(self, raw_text: str | None) -> None:
@@ -187,9 +185,9 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     handler = ConnectionHandler(websocket, user_id, device_id)
     try:
         if device_id is None:
-            manager.add(user_id, websocket)  # 沒有裝置身分，送出的 frame 一律被拒絕
+            manager.add(user_id, websocket, login_id=claims.session_id)  # 沒有裝置身分，送出的 frame 一律被拒絕
         else:
-            manager.add_pending(user_id, websocket, device_id, token)
+            manager.add_pending(user_id, websocket, device_id, claims.session_id)
             if not await DeviceAuthenticator(websocket, claims, device_id).run():
                 return
         await handler.serve()

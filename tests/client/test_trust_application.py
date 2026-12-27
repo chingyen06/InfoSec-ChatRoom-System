@@ -122,6 +122,20 @@ class TrustApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.rest.peer, self.rest.evidence = replacement, evidence
         self.assertEqual((await self.approve()).value.row.state, "trusted")
 
+    async def test_approval_without_a_username_asks_again_without_stopping_messaging(self):
+        await self.ready()
+        await self.app._device_integrations.trust_operation(
+            self.context, lambda store, _: store.approve(self.rest.peer, self.rest.evidence))
+        bundle = self.app._device_integrations._bundle
+        devices = (await self.app.find_peer("bob")).value.devices
+        listed = (await self.app.device_trust_states(devices, origin=self.context)).value
+        self.assertEqual((listed.rows[0].state, listed.stopped), ("needs_name", False))
+        self.assertIs(self.app._device_integrations._bundle, bundle)
+        inspected = await self.inspect()
+        self.assertEqual((inspected.row.state, inspected.stopped), ("needs_name", False))
+        self.assertIsNotNone(inspected.ticket)
+        self.assertEqual((await self.approve()).value.row.state, "trusted")
+
     async def test_revision_race_consumes_stale_ticket(self):
         await self.ready()
         expired = await self.inspect()

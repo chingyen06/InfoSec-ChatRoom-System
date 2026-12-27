@@ -29,6 +29,7 @@ HANDSHAKE_LABELS = {
     HandshakeFailure.TIMEOUT: "安全會話協商逾時，請重新協商。",
     HandshakeFailure.SEND_FAILED: "封包送出結果不明，原會話已停止使用。",
     HandshakeFailure.TRUST_CHANGED: "裝置信任已改變，請重新確認。",
+    HandshakeFailure.TRUST_UNCONFIRMED: "無法連上伺服器確認對方裝置，安全會話已停止；請確認網路後重新協商。",
     HandshakeFailure.PROTOCOL_FAILED: "安全驗證失敗，訊息未交付。",
 }
 TRANSPORT_ERROR_LABELS = {

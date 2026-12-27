@@ -43,11 +43,11 @@ COMMON_RESPONSES = {
 
 
 async def get_caller(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)) -> DeviceCaller:
-    """裝置身分取自以同一 token 完成 Challenge-Response 的現存連線，不接受 Client 自行宣告。"""
+    """裝置身分取自以同一登入完成 Challenge-Response 的現存連線，不接受 Client 自行宣告。"""
     claims = await run_in_threadpool(authenticate_token, credentials.credentials)
     if claims is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token")
-    device_id = manager.authenticated_device(claims.user_id, credentials.credentials)
+    device_id = manager.authenticated_device(claims.user_id, claims.session_id)
     if device_id is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "authenticated device connection required")
     return DeviceCaller(claims.user_id, device_id)

@@ -18,6 +18,9 @@ from client.device.trust import Fingerprints, TrustError, TrustState, candidate_
 from client.storage.trust import TrustRepository
 from client.storage.migrations import LocalDatabaseError
 
+# Display state for PeerTrust.needs_name; never stored.
+NEEDS_NAME = "needs_name"
+
 
 class TrustStatus(StrEnum):
     NOT_CONFIGURED = "not_configured"
@@ -129,8 +132,9 @@ class TrustService:
         record = await self._runtime.trust_operation(context, operation)
         if record is not None and record.state is TrustState.KEY_CHANGED and self.key_change_handler is not None:
             await self.key_change_handler(context, candidate)
-        return TrustRow(candidate, record.state.value if record else TrustState.UNVERIFIED.value,
-                        record.revision if record else 0)
+        if record is None:
+            return TrustRow(candidate, TrustState.UNVERIFIED.value, 0)
+        return TrustRow(candidate, NEEDS_NAME if record.needs_name else record.state.value, record.revision)
 
     async def _run(self, action, *, origin=None, devices=(), username=None, device_id=None, ticket=None, expected=None):
         session = self._auth.current_session
@@ -265,7 +269,7 @@ class TrustService:
                     guard()
                     row = TrustRow(candidate, record.state.value, record.revision)
                 new_ticket = None
-                if (action == "inspect" and row.state in (TrustState.UNVERIFIED.value, TrustState.KEY_CHANGED.value)
+                if (action == "inspect" and row.state in (TrustState.UNVERIFIED.value, TrustState.KEY_CHANGED.value, NEEDS_NAME)
                         and (candidate.user_id, candidate.device_id) != (context.scope.account_id, context.device_id)):
                     new_ticket = str(uuid.uuid4())
                     while len(self._tickets) >= 64:

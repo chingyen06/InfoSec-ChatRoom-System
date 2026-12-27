@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -86,5 +87,6 @@ async def revoke_device(
 ):
     result = await run_in_threadpool(service.revoke, user, device_id, claims.session_id)
     await RecoveryNotifier(manager).notify(result.closed_transfers)
-    await manager.close_device(result.device.id)
+    # 先標記 4403 的裝置連線，其餘以同一登入開啟的連線以 4401 關閉
+    await asyncio.gather(manager.close_device(result.device.id), manager.close_logins(result.ended_logins))
     return result.device

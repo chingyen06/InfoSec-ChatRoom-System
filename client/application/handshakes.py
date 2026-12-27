@@ -24,12 +24,20 @@ from client.application.messaging_events import EncryptedFramePrepared, Handshak
 from client.domain.context import normalize_uuid
 from client.integrations.handshake_security import TrustedKeyCache
 from client.integrations.messaging import MessagingBridge, MessagingBridgeError
+from client.transport.http_client import HttpResponseError, HttpTransportError
 
 
 class HandshakeError(Exception):
     def __init__(self, reason: HandshakeFailure):
         self.reason = reason
         super().__init__("Handshake coordination failed: " + reason.value)
+
+
+def _temporary(error):
+    """No answer from the server: neither confirms the peer nor shows a change."""
+    if isinstance(error, HttpResponseError):
+        return error.status_code in (408, 429) or error.status_code >= 500
+    return isinstance(error, HttpTransportError)
 
 
 class _DeferredEvents:
@@ -110,8 +118,10 @@ class HandshakeService:
     async def _validate_plaintext(self, event):
         self._check()
         peer = (event.header.sender_id, event.header.sender_device_id)
-        if event.header.session_id not in self._ready or self._keys.resolve_key(self.context.scope, *peer) is None:
-            await self._invalidate_peer(*peer)
+        lapsed = self._keys.resolve_key(self.context.scope, *peer) is None
+        if event.header.session_id not in self._ready or lapsed:
+            await self._invalidate_peer(*peer, HandshakeFailure.TRUST_UNCONFIRMED if lapsed
+                                        else HandshakeFailure.TRUST_CHANGED)
             raise HandshakeError(HandshakeFailure.UNTRUSTED)
 
     def _check(self, *, connected=True):
@@ -186,48 +196,68 @@ class HandshakeService:
         self._sessions.pop(sid, None)
         self._issue(reason, sid)
 
-    async def _invalidate_peer(self, user, device):
+    async def _invalidate_peer(self, user, device, reason=HandshakeFailure.TRUST_CHANGED):
+        """End a peer's sessions; a lease that merely ran out is TRUST_UNCONFIRMED."""
         task = self._renewals.pop((user, device), None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
         self._keys.remove(user, device)
         for sid, snapshot in tuple(self._sessions.items()):
             if (snapshot.peer_user_id, snapshot.peer_device_id) == (user, device):
-                await self._fail_session(sid, HandshakeFailure.TRUST_CHANGED)
+                await self._fail_session(sid, reason)
         await self._bridge.invalidate_peer(device)
 
+    async def _confirm_again(self, pinned):
+        """Extend the lease only on a fresh, matching answer; else return the reason."""
+        peer, scope, task = (pinned.user_id, pinned.device_id), self.context.scope, asyncio.current_task()
+        # Do not block unrelated sends or the receive loop on directory I/O.
+        lookup = await self._directory.check_peer_device(pinned.username, pinned.device_id)
+        self._check()
+        current = lookup.value.candidate
+        if (lookup.context != self.context or lookup.value.status != PeerDeviceStatus.CANDIDATE_AVAILABLE
+                or current is None or (current.user_id, current.device_id) != peer
+                or current.username != pinned.username or self._renewals.get(peer) is not task):
+            return HandshakeFailure.TRUST_CHANGED
+        approved = await self._security.confirm_key(scope, current)
+        async with self._order:
+            self._check()
+            if (self._renewals.get(peer) is not task
+                    or current.x25519_public_key != pinned.x25519_public_key
+                    or current.ed25519_public_key != pinned.ed25519_public_key
+                    or not self._keys.matches(current, approved)):
+                return HandshakeFailure.TRUST_CHANGED
+            if self._keys.resolve_key(scope, *peer) is None:
+                return HandshakeFailure.TRUST_UNCONFIRMED  # A matching answer, but after the lease.
+            self._keys.install(current, approved)
+            return None
+
     async def _renew_peer(self, pinned):
-        peer = pinned.user_id, pinned.device_id
-        scope = self.context.scope
-        task = asyncio.current_task()
+        """Renew halfway through each lease.
+
+        An unreachable server is retried, but never past the current lease. Any
+        other failure or a changed peer ends its sessions immediately.
+        """
+        peer, task = (pinned.user_id, pinned.device_id), asyncio.current_task()
+        delay, reason = self._keys.refresh_interval, HandshakeFailure.TRUST_UNCONFIRMED
         while self._renewals.get(peer) is task:
-            await asyncio.sleep(self._keys.refresh_interval)
+            await asyncio.sleep(delay)
             try:
                 self._check()
-                if self._keys.resolve_key(scope, *peer) is None:
+                if self._keys.resolve_key(self.context.scope, *peer) is None:
                     break
-                # Do not block unrelated sends or the receive loop on directory I/O.
-                lookup = await self._directory.check_peer_device(pinned.username, pinned.device_id)
-                self._check()
-                current = lookup.value.candidate
-                if (lookup.context != self.context or lookup.value.status != PeerDeviceStatus.CANDIDATE_AVAILABLE
-                        or current is None or (current.user_id, current.device_id) != peer
-                        or current.username != pinned.username or self._renewals.get(peer) is not task):
+                failure = await self._confirm_again(pinned)
+                if failure is not None:
+                    reason = failure
                     break
-                approved = await self._security.confirm_key(scope, current)
-                async with self._order:
-                    self._check()
-                    if (self._renewals.get(peer) is not task or self._keys.resolve_key(scope, *peer) is None
-                            or current.x25519_public_key != pinned.x25519_public_key
-                            or current.ed25519_public_key != pinned.ed25519_public_key
-                            or not self._keys.matches(current, approved)):
-                        break
-                    self._keys.install(current, approved)
-            except Exception:
-                break
+                delay = self._keys.refresh_interval
+            except Exception as error:
+                if not _temporary(error):
+                    reason = HandshakeFailure.TRUST_CHANGED
+                    break
+                delay = self._keys.retry_interval
         async with self._order:
             if self._renewals.get(peer) is task and not self._closed and self._guard(self.context):
-                await self._invalidate_peer(*peer)
+                await self._invalidate_peer(*peer, reason)
 
     async def _prepare_peer(self, username, device_id):
         self._check()
@@ -260,7 +290,9 @@ class HandshakeService:
             await self._invalidate_peer(candidate.user_id, device_id)
             raise HandshakeError(HandshakeFailure.UNTRUSTED if approved is None else HandshakeFailure.KEY_MISMATCH)
         previous = self._keys.resolve_key(self.context.scope, candidate.user_id, device_id)
-        if previous is None or not self._keys.matches(candidate, previous):
+        if previous is None:
+            await self._invalidate_peer(candidate.user_id, device_id, HandshakeFailure.TRUST_UNCONFIRMED)
+        elif not self._keys.matches(candidate, previous):
             await self._invalidate_peer(candidate.user_id, device_id)
         self._keys.install(candidate, approved)
         binding = candidate.user_id, device_id
@@ -447,7 +479,7 @@ class HandshakeService:
                     if self._keys.resolve_key(self.context.scope, info.peer_user_id, info.peer_device_id) is None:
                         untrusted.add((info.peer_user_id, info.peer_device_id))
             for peer in untrusted:
-                await self._invalidate_peer(*peer)
+                await self._invalidate_peer(*peer, HandshakeFailure.TRUST_UNCONFIRMED)
             return tuple(sorted(before - self._sessions.keys()))
 
     async def send_prepared(self, frame: EncryptedFramePrepared):

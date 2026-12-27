@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     postgres_port: int = 5432
     jwt_secret: str
     jwt_expire_minutes: int = 60
+    # 同一次登入延長 token 的總時限，從輸入密碼起算
+    login_max_minutes: int = Field(default=720, gt=0)
     server_id: str = "infosec-chatroom"
     http_allowed_hosts: str = "localhost,127.0.0.1,::1,server"
     device_challenge_ttl_seconds: int = 60

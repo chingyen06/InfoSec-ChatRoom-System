@@ -50,8 +50,8 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 |---|---|---|
 | id | UUID | 主鍵 |
 | user_id | UUID | FK users.id，已索引 |
-| created_at | timestamptz | 登入時間 |
-| expires_at | timestamptz | 到期時間，已索引；每次有人登入時刪除到期紀錄 |
+| created_at | timestamptz | 登入時間，延長登入的總時限由此起算 |
+| expires_at | timestamptz | 到期時間，已索引；延長登入時延後，每次有人登入時刪除到期紀錄 |
 | revoked_at | timestamptz | 因撤銷裝置而失效的時間，未失效為 null |
 
 ## login_session_devices

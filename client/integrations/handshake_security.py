@@ -52,6 +52,10 @@ class TrustedKeyCache:
         # The independent device resolver also has a 60-second default lease.
         return min(self._ttl, 60) / 2
 
+    @property
+    def retry_interval(self):
+        return self.refresh_interval / 10
+
     @staticmethod
     def matches(candidate, key):
         return (isinstance(key, Ed25519PublicKey)

@@ -5,9 +5,10 @@ from datetime import timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from app import connection_auth
+from app.api.messages import ConnectionHandler
 from app.connections import ConnectionManager
 from app.database import database
 from app.device_auth import utc_now
@@ -406,3 +407,49 @@ def test_manager_close_device_closes_pending_and_authenticated_connections():
         assert manager.authenticate(user, pending) is False
 
     asyncio.run(scenario())
+
+
+def test_manager_close_logins_stops_every_connection_before_waiting():
+    async def scenario():
+        manager, user, ended, kept = ConnectionManager(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        release = asyncio.Event()
+
+        class Unresponsive(FakeWebSocket):
+            async def close(self, code=1000):
+                await release.wait()
+                self.closed = code
+
+        slow, pending, other, unrelated = Unresponsive(), FakeWebSocket(), FakeWebSocket(), FakeWebSocket()
+        device = uuid.uuid4()
+        manager.add(user, slow, device, ended)
+        manager.add_pending(user, pending, uuid.uuid4(), ended)
+        manager.add(user, other, None, ended)
+        manager.add(user, unrelated, uuid.uuid4(), kept)
+        closing = asyncio.create_task(manager.close_logins({ended}))
+        await asyncio.sleep(0.01)
+        assert (slow.closed, pending.closed, other.closed, unrelated.closed) == (None, 4401, 4401, None)
+        assert await manager.send_to_user(user, {"x": 1}, device) == 0
+        assert manager.authenticate(user, pending) is False
+        release.set()
+        await closing
+        assert slow.closed == 4401
+
+    asyncio.run(scenario())
+
+
+def test_frame_received_after_the_server_closed_is_not_processed(monkeypatch):
+    class Closing:
+        application_state = WebSocketState.CONNECTED
+
+        async def receive(self):
+            self.application_state = WebSocketState.DISCONNECTED  # 等待期間由撤銷流程關閉
+            return {"type": "websocket.receive", "text": "{}"}
+
+    handled = []
+
+    async def handle(self, raw_text):
+        handled.append(raw_text)
+
+    monkeypatch.setattr(ConnectionHandler, "handle", handle)
+    asyncio.run(ConnectionHandler(Closing(), uuid.uuid4(), uuid.uuid4()).serve())
+    assert handled == []

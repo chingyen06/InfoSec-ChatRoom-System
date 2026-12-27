@@ -14,6 +14,7 @@ class HandshakeFailure(StrEnum):
     KEY_MISMATCH = "key_mismatch"
     PROVIDER_FAILED = "provider_failed"
     TRUST_CHANGED = "trust_changed"
+    TRUST_UNCONFIRMED = "trust_unconfirmed"
     TIMEOUT = "timeout"
     SEND_FAILED = "send_failed"
     CONNECTION_LOST = "connection_lost"

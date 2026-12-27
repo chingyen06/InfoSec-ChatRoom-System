@@ -10,8 +10,8 @@ from app.auth import token_service
 from app.database import database
 from app.models import LoginSession
 from app.security import TokenClaims
+from app.sessions import LoginSessionService
 
-from .conftest import sign_auth
 from .recovery_fixtures import enroll
 
 
@@ -88,14 +88,12 @@ def test_revocation_does_not_affect_other_accounts(client, login, make_account):
 
 def test_login_revoked_during_authentication_cannot_finish(client, login):
     with login.account.ws_raw(login.laptop.id, token=login.unbound) as websocket:
-        challenge = websocket.receive_json()
+        websocket.receive_json()
         assert revoke(client, login.phone, login.laptop.token) == 200
-        proof = {
-            "challenge_id": challenge["data"]["challenge_id"],
-            "signature": sign_auth(login.laptop.key, challenge["data"]),
-        }
-        websocket.send_json({"v": 1, "type": "auth_proof", "data": proof})
-        assert websocket.receive_json()["code"] == "auth_failed"
+        assert closed_with(websocket) == 4401
+    with database.session_factory() as session:
+        claims = token_service.decode(login.unbound)
+        assert LoginSessionService(session).bind_device(claims, uuid.UUID(login.laptop.id)) is False
 
 
 def test_signed_token_without_login_record_is_rejected(client, login):
@@ -113,3 +111,86 @@ def test_expired_logins_are_purged(client, login):
     client.post("/login", json={"username": login.account.username, "password": "password123"})
     with database.session_factory() as session:
         assert session.get(LoginSession, session_id) is None
+
+
+def closed_with(websocket) -> int:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        websocket.receive_json()
+    return closed.value.code
+
+
+def test_revocation_closes_other_devices_opened_with_the_same_login(client, login):
+    """以手機的 token 加入並連線的裝置，不可在手機撤銷後繼續收發。"""
+    added = login.account.register_device("added")
+    with login.laptop.online() as laptop, login.phone.online() as phone:
+        with login.account.ws_raw(added["id"], token=login.phone.token) as websocket:
+            login.account.authenticate(websocket, added["id"])
+            with login.account.ws_raw(None, token=login.unbound) as unbound:
+                assert revoke(client, login.phone, login.laptop.token) == 200
+                assert closed_with(unbound) == 4401
+            assert closed_with(websocket) == 4401
+        assert closed_with(phone) == 4403
+        laptop.send_json({"v": 1, "type": "unknown", "data": {}})
+        assert laptop.receive_json()["type"] == "error"
+
+
+def refresh(client, token: str):
+    return client.post("/login/refresh", headers={"Authorization": f"Bearer {token}"})
+
+
+def set_times(token: str, *, created: timedelta, expires: timedelta) -> None:
+    now = datetime.now(timezone.utc)
+    with database.engine.begin() as connection:
+        connection.execute(
+            update(LoginSession)
+            .where(LoginSession.id == token_service.decode(token).session_id)
+            .values(created_at=now + created, expires_at=now + expires)
+        )
+
+
+def test_login_reports_its_lifetime(client, make_account):
+    account = make_account()
+    body = client.post("/login", json={"username": account.username, "password": "password123"}).json()
+    assert 3590 <= body["expires_in"] <= 3600
+
+
+def test_connected_device_extends_the_same_login(client, login):
+    set_times(login.phone.token, created=timedelta(minutes=-50), expires=timedelta(minutes=10))
+    with login.phone.online():
+        response = refresh(client, login.phone.token)
+    assert response.status_code == 200 and 3590 <= response.json()["expires_in"] <= 3600
+    renewed = response.json()["access_token"]
+    assert token_service.decode(renewed) == token_service.decode(login.phone.token)
+    assert status(client, renewed) == 200
+    assert revoke(client, login.phone, login.laptop.token) == 200
+    assert (status(client, renewed), status(client, login.phone.token)) == (401, 401)
+
+
+def test_token_without_a_connected_device_cannot_be_extended(client, login):
+    assert refresh(client, login.phone.token).status_code == 403
+    assert refresh(client, login.unbound).status_code == 403
+    with login.account.ws_raw(login.phone.id, token=login.phone.token) as websocket:
+        websocket.receive_json()
+        assert refresh(client, login.phone.token).status_code == 403
+    with login.laptop.online():
+        assert refresh(client, login.phone.token).status_code == 403
+
+
+def test_extension_stops_at_the_total_limit(client, login):
+    with login.phone.online():
+        set_times(login.phone.token, created=timedelta(minutes=-700), expires=timedelta(minutes=5))
+        assert 1190 <= refresh(client, login.phone.token).json()["expires_in"] <= 1200
+        assert 1190 <= refresh(client, login.phone.token).json()["expires_in"] <= 1200
+        set_times(login.phone.token, created=timedelta(minutes=-721), expires=timedelta(minutes=5))
+        assert refresh(client, login.phone.token).json()["expires_in"] <= 300
+        set_times(login.phone.token, created=timedelta(minutes=-60), expires=timedelta(seconds=-1))
+        assert refresh(client, login.phone.token).status_code == 401
+
+
+def test_recovery_identity_survives_a_token_extension(client, login):
+    set_times(login.phone.token, created=timedelta(minutes=-50), expires=timedelta(minutes=10))
+    with login.phone.online():
+        renewed = refresh(client, login.phone.token).json()["access_token"]
+        missing = f"/recovery/transfers/{uuid.uuid4()}"
+        for token in (renewed, login.phone.token):
+            assert client.get(missing, headers={"Authorization": f"Bearer {token}"}).status_code == 404

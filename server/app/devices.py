@@ -20,6 +20,7 @@ REVOKED = "revoked"
 class RevocationResult:
     device: Device
     closed_transfers: list[ClosedTransfer]
+    ended_logins: set[uuid.UUID]
 
 
 class DeviceService:
@@ -71,7 +72,9 @@ class DeviceService:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
         if device.user_id != user.id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "not your device")
+        ended: set[uuid.UUID] = set()
         closed: list[ClosedTransfer] = []
+        logins = LoginSessionService(self._session)
         if device.status != REVOKED:
             transfers = RecoveryTransferRepository(self._session)
             transfers.lock_account(user.id)
@@ -83,11 +86,11 @@ class DeviceService:
                 .where(DeviceChallenge.device_id == device.id, DeviceChallenge.used_at.is_(None))
                 .values(used_at=device.revoked_at)
             )
-            LoginSessionService(self._session).revoke_unbound(user.id, current_session, device.revoked_at)
+            ended = logins.revoke_unbound(user.id, current_session, device.revoked_at)
             closed = transfers.revoke_device(device.id, device.revoked_at)
             self._session.commit()
             self._session.refresh(device)
-        return RevocationResult(device, closed)
+        return RevocationResult(device, closed, ended | logins.bound_to(device.id))
 
 
 def get_device_service(session: Session = Depends(database.get_session)) -> DeviceService:

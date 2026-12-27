@@ -50,10 +50,26 @@ def test_old_unnamed_record_requires_fresh_evidence(vault):
     peer, proof = make_peer()
     asyncio.run(store.approve(peer, proof))
     named = replace(peer, username="bob")
-    changed = store._confirm(named, None)
-    assert changed.state is TrustState.KEY_CHANGED
-    bound = asyncio.run(store.approve(named, proof, revision=changed.revision))
-    assert bound.username == "bob" and not bound.matches(peer)
+    pending = store._confirm(named, None)
+    # The keys did not change, but the server's name alone never restores trust.
+    assert pending.state is TrustState.UNVERIFIED and pending.needs_name and pending.username is None
+    assert store._confirm(named, None) == pending
+    with pytest.raises(TrustError):
+        asyncio.run(store.approve(named, make_peer()[1], revision=pending.revision))
+    bound = asyncio.run(store.approve(named, proof, revision=pending.revision))
+    assert bound.username == "bob" and not bound.needs_name and not bound.matches(peer)
+
+
+@pytest.mark.parametrize("asked_first", [False, True])
+def test_old_unnamed_record_still_reports_changed_keys(vault, asked_first):
+    store, _, _ = vault
+    peer, proof = make_peer()
+    asyncio.run(store.approve(peer, proof))
+    if asked_first:
+        assert store._confirm(replace(peer, username="bob"), None).needs_name
+    replacement, _ = make_peer()
+    substituted = replace(replacement, user_id=peer.user_id, device_id=peer.device_id, username="bob")
+    assert store._confirm(substituted, None).state is TrustState.KEY_CHANGED
 
 
 def test_restart_substitution_and_revoke(vault, vault_root):

@@ -112,8 +112,22 @@ class PeerTrust:
                 or (candidate.user_id, candidate.device_id) != (self.user_id, self.device_id)):
             raise TrustError("Wrong peer")
         if self.state is TrustState.TRUSTED and not self.matches(candidate):
-            return replace(self, state=TrustState.KEY_CHANGED, revision=self.revision + 1)
-        return self
+            # The server's name is not evidence, so an unnamed record never adopts
+            # it. With unchanged keys, ask for confirmation, not a key change.
+            state = TrustState.UNVERIFIED if self._matches_unnamed(candidate) else TrustState.KEY_CHANGED
+        elif self.needs_name and not self._matches_unnamed(candidate):
+            state = TrustState.KEY_CHANGED
+        else:
+            return self
+        return replace(self, state=state, revision=self.revision + 1)
+
+    @property
+    def needs_name(self):
+        """Approved before usernames were pinned; unusable until confirmed again."""
+        return self.state is TrustState.UNVERIFIED and self.username is None
+
+    def _matches_unnamed(self, candidate):
+        return self.username is None and self.matches(replace(candidate, username=None))
 
     def approve(self, candidate, expected: Fingerprints):
         if (self.state not in (TrustState.UNVERIFIED, TrustState.KEY_CHANGED)

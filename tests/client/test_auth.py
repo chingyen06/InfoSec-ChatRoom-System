@@ -70,6 +70,109 @@ class DelayedResponse:
         return value
 
 
+class LoginExtensionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now, self.refreshes, self.lifetime, self.answer = 1000.0, [], 3600, None
+
+        async def handler(method, path, kwargs):
+            if path == "/login":
+                return {"access_token": "token-0", "token_type": "bearer", "expires_in": self.lifetime}
+            if path == "/login/refresh":
+                self.refreshes.append((method, kwargs["token"]))
+                if self.answer is not None:
+                    return await self.answer()
+                return {"access_token": f"token-{len(self.refreshes)}", "token_type": "bearer", "expires_in": self.lifetime}
+            return await default_handler(method, path, kwargs)
+
+        self.client = FakeRestClient(handler)
+        self.auth = AuthService(settings(), client_factory=lambda _: self.client, clock=lambda: self.now)
+        self.addCleanup(self.auth.logout)
+        await self.auth.login("alice", "fixture-password")
+
+    async def request(self):
+        result = await self.auth.request("GET", "/example")
+        while self.auth._refreshing is not None:
+            await asyncio.sleep(0)
+        return result
+
+    def token(self):
+        return self.auth.current_session.context.access_token
+
+    async def test_requests_extend_the_login_after_half_its_lifetime(self):
+        stamp = self.auth.current_session.context.stamp
+        self.now += 1799
+        await self.request()
+        self.assertEqual((self.refreshes, self.token()), ([], "token-0"))
+        self.now += 1
+        result = await self.request()
+        self.assertEqual((self.refreshes, self.token()), ([("POST", "token-0")], "token-1"))
+        self.assertEqual((result.context, self.auth.current_session.context.stamp), (stamp, stamp))
+        self.assertTrue(self.auth.accepts(stamp))
+        await self.request()
+        self.assertEqual(len(self.refreshes), 1)
+        self.assertEqual(self.client.calls[-1][2]["token"], "token-1")
+
+    async def test_local_work_alone_also_extends_an_idle_login(self):
+        async def local(context):
+            return context.access_token
+        self.now += 1800
+        self.assertEqual((await self.auth.run(local)).value, "token-0")
+        while self.auth._refreshing is not None:
+            await asyncio.sleep(0)
+        self.assertEqual((await self.auth.run(local)).value, "token-1")
+        self.assertEqual(len(self.refreshes), 1)
+
+    async def test_failed_extension_keeps_the_login_and_waits_before_retrying(self):
+        async def fail():
+            raise self.error
+        self.answer = fail
+        self.now += 1800
+        for index, error in enumerate((HttpTransportError("timeout"), HttpResponseError(403, None, ()),
+                                       HttpResponseError(401, None, ()), HttpResponseError(404, None, ())), 1):
+            self.error = error
+            await self.request()
+            await self.request()
+            self.assertEqual((len(self.refreshes), self.token(), self.auth.state), (index, "token-0", AuthState.SIGNED_IN))
+            self.now += AuthService.REFRESH_RETRY
+        self.answer = None
+        await self.request()
+        self.assertEqual(self.token(), "token-5")
+
+    async def test_extension_stops_at_the_servers_total_limit(self):
+        self.now += 1800
+        self.lifetime = 1800
+        await self.request()
+        self.now += 1700
+        await self.request()
+        self.assertEqual((len(self.refreshes), self.token()), (1, "token-1"))
+
+    async def test_servers_without_a_lifetime_are_never_asked(self):
+        for value in (None, 0, -1, True, "3600", 10 ** 9):
+            self.lifetime = value
+            await self.auth.login("alice", "fixture-password")
+            self.now += 10 ** 7
+            await self.request()
+        self.assertEqual(self.refreshes, [])
+
+    async def test_pending_extension_never_crosses_a_login_change(self):
+        delayed = DelayedResponse()
+        self.answer = lambda: delayed.wait({"access_token": "late", "token_type": "bearer", "expires_in": 3600})
+        self.now += 1800
+        await self.auth.request("GET", "/example")
+        await delayed.started.wait()
+        await self.auth.login("alice", "fixture-password")
+        delayed.release.set()
+        while self.auth._refreshing is not None:
+            await asyncio.sleep(0)
+        self.assertEqual(self.token(), "token-0")
+
+    async def test_binding_a_device_keeps_the_extended_token(self):
+        self.now += 1800
+        await self.request()
+        self.auth.bind_device(self.auth.current_session.context.stamp, BOB)
+        self.assertEqual(self.token(), "token-1")
+
+
 class AuthServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.client = FakeRestClient()

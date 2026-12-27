@@ -23,6 +23,18 @@ class LoginSessionService:
         self._session.commit()
         return login
 
+    def extend(self, claims: TokenClaims, lifetime: timedelta, max_lifetime: timedelta) -> LoginSession | None:
+        """延後到期時間，但不超過登入起算的總時限，也不會縮短；登入已失效時回傳 None。"""
+        login_id = self._session.scalar(self._active(claims).with_for_update())
+        if login_id is None:
+            self._session.rollback()
+            return None
+        login = self._session.get(LoginSession, login_id)
+        limit = min(datetime.now(timezone.utc) + lifetime, login.created_at + max_lifetime)
+        login.expires_at = max(login.expires_at, limit)
+        self._session.commit()
+        return login
+
     def is_active(self, claims: TokenClaims) -> bool:
         return self._session.scalar(self._active(claims)) is not None
 
@@ -39,10 +51,18 @@ class LoginSessionService:
         self._session.commit()
         return True
 
-    def revoke_unbound(self, user_id: uuid.UUID, keep: uuid.UUID, now: datetime) -> None:
-        """無法確認屬於哪台裝置的登入一併失效，`keep` 除外；由呼叫者 commit。"""
+    def bound_to(self, device_id: uuid.UUID) -> set[uuid.UUID]:
+        """曾以該裝置完成認證的登入。"""
+        return set(
+            self._session.scalars(
+                select(LoginSessionDevice.session_id).where(LoginSessionDevice.device_id == device_id)
+            )
+        )
+
+    def revoke_unbound(self, user_id: uuid.UUID, keep: uuid.UUID, now: datetime) -> set[uuid.UUID]:
+        """無法確認屬於哪台裝置的登入一併失效，`keep` 除外；回傳失效的登入，由呼叫者 commit。"""
         bound = exists().where(LoginSessionDevice.session_id == LoginSession.id)
-        self._session.execute(
+        revoked = self._session.scalars(
             update(LoginSession)
             .where(
                 LoginSession.user_id == user_id,
@@ -51,8 +71,10 @@ class LoginSessionService:
                 ~bound,
             )
             .values(revoked_at=now)
+            .returning(LoginSession.id)
             .execution_options(synchronize_session=False)
         )
+        return set(revoked)
 
     @staticmethod
     def _active(claims: TokenClaims):
