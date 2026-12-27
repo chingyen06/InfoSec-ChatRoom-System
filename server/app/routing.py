@@ -1,6 +1,5 @@
 import uuid
 
-from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
 from app.devices import ACTIVE
@@ -31,11 +30,6 @@ class RouteValidator:
 
     def require_recipient_device(self, recipient_id: uuid.UUID, recipient_device_id: uuid.UUID) -> None:
         self._require_active(recipient_device_id, recipient_id, "recipient")
-
-    def has_active_device(self, user_id: uuid.UUID) -> bool:
-        return bool(
-            self._session.scalar(select(exists().where(Device.user_id == user_id, Device.status == ACTIVE)))
-        )
 
     def _require_active(self, device_id: uuid.UUID, user_id: uuid.UUID, role: str) -> None:
         device = self._session.get(Device, device_id)

@@ -50,7 +50,7 @@ Client 以裝置的 Ed25519 私鑰簽署後回 `auth_proof`，收到 `auth_ok` �
 
 - 加密訊息的 Sender Echo 只回給傳送裝置。
 - 相同封包重送為冪等，尚未送達過收件端時會補推；同一 `(sender_device, recipient_device, session_id, sequence)` 的不同封包回 `duplicate_sequence`。
-- 已使用加密裝置的使用者不可傳送明文（`downgrade_rejected`）。
+- 不接受明文訊息（`version` 1），一律回 `downgrade_rejected`。
 - token 無效或裝置認證失敗：close code `4401`；裝置無效或已撤銷：close code `4403`。
 - 備份移轉授權取消或失效時，雙方裝置收到 code `recovery_cancelled` 或 `recovery_revoked`，`detail` 為 grant ID。
 - 錯誤：`{"v": 1, "type": "error", "code": "<code>", "detail": "<訊息>"}`，code 見 docs/API.md。

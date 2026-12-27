@@ -6,18 +6,28 @@ import pytest
 from sqlalchemy.exc import OperationalError
 from starlette.websockets import WebSocketDisconnect
 
+from app.database import database
+from app.models import Message
+
 from .conftest import b64, envelope, new_session_id, non_canonical_base64
 
 
-def test_legacy_plaintext_flow(make_account, client):
+def test_plaintext_between_accounts_without_devices_is_rejected(make_account, client):
     alice, bob = make_account(), make_account()
-    with bob.ws() as bob_ws, alice.ws() as alice_ws:
-        alice_ws.send_json({"recipient_id": bob.id, "ciphertext": "hello", "nonce": None})
-        frame = bob_ws.receive_json()
-        assert frame["type"] == "message" and frame["data"]["ciphertext"] == "hello"
-        assert alice_ws.receive_json()["data"]["id"] == frame["data"]["id"]
-    history = client.get(f"/messages?peer_id={bob.id}", headers=alice.headers).json()
-    assert [m["ciphertext"] for m in history] == ["hello"]
+    plaintext = {"recipient_id": bob.id, "ciphertext": "hello", "nonce": None}
+    with alice.ws() as ws:
+        assert error_code(ws, plaintext) == "downgrade_rejected"
+        assert error_code(ws, {"v": 1, "type": "message", "data": {**plaintext, "version": 1}}) == "downgrade_rejected"
+    assert client.get(f"/messages?peer_id={bob.id}", headers=alice.headers).json() == []
+
+
+def test_stored_plaintext_remains_readable(make_account, client):
+    alice, bob = make_account(), make_account()
+    with database.session_factory() as session:
+        session.add(Message(version=1, sender_id=alice.id, recipient_id=bob.id, ciphertext="old"))
+        session.commit()
+    history = client.get(f"/messages?peer_id={alice.id}", headers=bob.headers).json()
+    assert [(m["version"], m["ciphertext"]) for m in history] == [(1, "old")]
 
 
 def test_encrypted_envelope_routed_to_device(make_account, client):
