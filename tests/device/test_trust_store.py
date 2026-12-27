@@ -22,6 +22,40 @@ def vault(vault_root):
     return store, secret, _directory(vault_root, scope, trust=True) / "trust.v1"
 
 
+def test_pinned_username_cannot_move_between_trusted_accounts(vault, vault_root):
+    store, secret, path = vault
+    b, b_proof = make_peer()
+    c, c_proof = make_peer()
+    b = replace(b, username="bob")
+    c = replace(c, username="carol")
+    for candidate, proof in ((b, b_proof), (c, c_proof)):
+        asyncio.run(store.approve(candidate, proof))
+    restarted = TrustStore(vault_root, store.scope, lambda _: secret)
+    assert b"carol" not in path.read_bytes()
+    assert asyncio.run(restarted.lookup(b.user_id, b.device_id)).username == "bob"
+    extra, extra_proof = make_peer()
+    with pytest.raises(TrustError):
+        asyncio.run(restarted.approve(replace(extra, username="bob"), extra_proof))
+    asyncio.run(restarted.approve(replace(extra, username="bob", user_id=b.user_id), extra_proof))
+    impostor = replace(c, username="bob")
+    changed = restarted._confirm(impostor, None)
+    assert changed.state is TrustState.KEY_CHANGED
+    with pytest.raises(TrustError):
+        asyncio.run(restarted.approve(impostor, c_proof, revision=changed.revision))
+    assert restarted._confirm(b, None).state is TrustState.TRUSTED
+
+
+def test_old_unnamed_record_requires_fresh_evidence(vault):
+    store, _, _ = vault
+    peer, proof = make_peer()
+    asyncio.run(store.approve(peer, proof))
+    named = replace(peer, username="bob")
+    changed = store._confirm(named, None)
+    assert changed.state is TrustState.KEY_CHANGED
+    bound = asyncio.run(store.approve(named, proof, revision=changed.revision))
+    assert bound.username == "bob" and not bound.matches(peer)
+
+
 def test_restart_substitution_and_revoke(vault, vault_root):
     store, secret, path = vault
     candidate, proof = make_peer()

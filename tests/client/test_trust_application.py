@@ -90,7 +90,8 @@ class TrustApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approved.value.row.state, "trusted")
         own_other, _ = peer(user_id=ALICE, device_id=str(uuid4()))
         self.rest.devices.append(dict(payload(own_other), status="active"))
-        listed = (await self.app.device_trust_states((self.rest.peer, self.rest.second, own_other), origin=self.context)).value
+        devices = (await self.app.find_peer("bob")).value.devices
+        listed = (await self.app.device_trust_states((*devices, own_other), origin=self.context)).value
         self.assertEqual([row.state for row in listed.rows], ["trusted", "unverified", "unverified"])
         self.assertIsNone((await self.inspect()).ticket)
 

@@ -47,6 +47,11 @@ class TrustedKeyCache:
         self._entries = {}
         self._lock = threading.Lock()
 
+    @property
+    def refresh_interval(self):
+        # The independent device resolver also has a 60-second default lease.
+        return min(self._ttl, 60) / 2
+
     @staticmethod
     def matches(candidate, key):
         return (isinstance(key, Ed25519PublicKey)

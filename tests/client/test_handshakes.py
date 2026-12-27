@@ -186,6 +186,32 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
         self.wires[0].peer = None
         return (await self.a.start_handshake("bob", PEER_DEVICE)).session.session_id
 
+    async def test_idle_trust_renews_until_peer_disappears(self):
+        for service in self.services:
+            service._keys._ttl = .4
+        sid = await self.established()
+        await self.until(lambda: all(len(provider.approvals) >= 4 for provider in self.security))
+        prepared = await self.a.prepare_message(
+            session_id=sid, peer_user_id=BOB, peer_device_id=PEER_DEVICE, plaintext=b"after renewal")
+        await self.a.send_prepared(prepared)
+        await self.until(lambda: any(isinstance(event, PlaintextReceived) for event in self.sinks[1].events))
+        self.devices["bob"] = []
+        await self.until(lambda: self.issues(0, HandshakeFailure.TRUST_CHANGED))
+        self.assertIsNone(self.a._keys.resolve_key(self.a.context.scope, BOB, PEER_DEVICE))
+
+    async def test_cancel_inflight_renewal_cannot_restore_invalidated_peer(self):
+        self.a._keys._ttl = .5
+        await self.established()
+        security = self.security[0]
+        security.started.clear()
+        security.delayed = True
+        await asyncio.wait_for(security.started.wait(), 2)
+        await self.a.invalidate_peer(BOB, PEER_DEVICE)
+        security.release.set()
+        await asyncio.sleep(0)
+        self.assertIsNone(self.a._keys.resolve_key(self.a.context.scope, BOB, PEER_DEVICE))
+        self.assertFalse(self.a._renewals)
+
     async def test_real_handshake_and_encrypted_exchange_use_only_approved_cache_keys(self):
         sid = await self.established()
         main_thread = threading.get_ident()

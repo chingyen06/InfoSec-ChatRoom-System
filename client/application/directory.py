@@ -9,7 +9,7 @@ trust and device verification remain the responsibility of Member 3 adapters.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from urllib.parse import quote
 
@@ -63,6 +63,7 @@ class DeviceCandidate:
     x25519_public_key: str
     ed25519_public_key: str
     availability: DeviceAvailability
+    username: str | None = None
 
     @property
     def trust(self) -> KeyTrust:
@@ -177,6 +178,7 @@ class DirectoryService:
         try:
             user = _profile(await self._read(origin, path), username)
             devices = _devices(await self._read(origin, path + "/devices"), user.id, "active")
+            devices = tuple(replace(item, username=user.username) for item in devices)
         except HttpResponseError as error:
             if error.status_code != 404:
                 raise
@@ -188,7 +190,8 @@ class DirectoryService:
     async def list_own_devices(self) -> AuthenticatedResult[tuple[DeviceCandidate, ...]]:
         origin = self._origin()
         devices = _devices(await self._read(origin, "/devices"), origin.scope.account_id, "own")
-        return AuthenticatedResult(origin, devices)
+        username = self._auth.current_session.user.username
+        return AuthenticatedResult(origin, tuple(replace(item, username=username) for item in devices))
 
     async def get_device(
         self, device_id: str, *, expected_user_id: str | None = None,

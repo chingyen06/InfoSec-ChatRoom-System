@@ -51,6 +51,7 @@ class HandshakeService:
         self._guard, self._sink = is_current, event_sink
         self._timeout, self._send_timeout = handshake_timeout, send_timeout
         self._keys = TrustedKeyCache(context.stamp, is_current=is_current, ttl=trust_ttl)
+        self._renewals = {}
         self._order = asyncio.Lock()
         self._bridge = None
         self._receiver = None
@@ -186,11 +187,47 @@ class HandshakeService:
         self._issue(reason, sid)
 
     async def _invalidate_peer(self, user, device):
+        task = self._renewals.pop((user, device), None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
         self._keys.remove(user, device)
         for sid, snapshot in tuple(self._sessions.items()):
             if (snapshot.peer_user_id, snapshot.peer_device_id) == (user, device):
                 await self._fail_session(sid, HandshakeFailure.TRUST_CHANGED)
         await self._bridge.invalidate_peer(device)
+
+    async def _renew_peer(self, pinned):
+        peer = pinned.user_id, pinned.device_id
+        scope = self.context.scope
+        task = asyncio.current_task()
+        while self._renewals.get(peer) is task:
+            await asyncio.sleep(self._keys.refresh_interval)
+            try:
+                self._check()
+                if self._keys.resolve_key(scope, *peer) is None:
+                    break
+                # Do not block unrelated sends or the receive loop on directory I/O.
+                lookup = await self._directory.check_peer_device(pinned.username, pinned.device_id)
+                self._check()
+                current = lookup.value.candidate
+                if (lookup.context != self.context or lookup.value.status != PeerDeviceStatus.CANDIDATE_AVAILABLE
+                        or current is None or (current.user_id, current.device_id) != peer
+                        or current.username != pinned.username or self._renewals.get(peer) is not task):
+                    break
+                approved = await self._security.confirm_key(scope, current)
+                async with self._order:
+                    self._check()
+                    if (self._renewals.get(peer) is not task or self._keys.resolve_key(scope, *peer) is None
+                            or current.x25519_public_key != pinned.x25519_public_key
+                            or current.ed25519_public_key != pinned.ed25519_public_key
+                            or not self._keys.matches(current, approved)):
+                        break
+                    self._keys.install(current, approved)
+            except Exception:
+                break
+        async with self._order:
+            if self._renewals.get(peer) is task and not self._closed and self._guard(self.context):
+                await self._invalidate_peer(*peer)
 
     async def _prepare_peer(self, username, device_id):
         self._check()
@@ -208,6 +245,8 @@ class HandshakeService:
                 await self._invalidate_peer(peer.user.id, device_id)
             raise HandshakeError(HandshakeFailure.PEER_UNAVAILABLE)
         candidate = peer.candidate
+        if candidate.username != username or candidate.device_id != device_id:
+            raise HandshakeError(HandshakeFailure.UNTRUSTED)
         try:
             approved = await self._security.confirm_key(self.context.scope, candidate)
         except asyncio.CancelledError:
@@ -224,6 +263,13 @@ class HandshakeService:
         if previous is None or not self._keys.matches(candidate, previous):
             await self._invalidate_peer(candidate.user_id, device_id)
         self._keys.install(candidate, approved)
+        binding = candidate.user_id, device_id
+        previous_task = self._renewals.get(binding)
+        if previous_task is not None:
+            previous_task.cancel()
+        task = asyncio.create_task(self._renew_peer(candidate))
+        self._renewals[binding] = task
+        task.add_done_callback(self._consume)
         return candidate
 
     async def prepare_peer(self, username, device_id):
@@ -434,6 +480,9 @@ class HandshakeService:
 
     async def _shutdown(self):
         self._closed = True
+        for task in self._renewals.values():
+            task.cancel()
+        self._renewals.clear()
         self._keys.clear()
         self._ready.clear()
         for sid in tuple(self._timers):
