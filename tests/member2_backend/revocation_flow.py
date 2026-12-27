@@ -107,9 +107,9 @@ async def confirmed_exercise(endpoint, server_id, root):
             other_id = registration.value["id"]
             local = (await a[0].revoke_local_device(a[3].device_id, confirmed=True, server=True, origin=a[3])).value
             assert local.accepted and local.keys and local.metadata and local.server == "confirmed"
-            devices = (await a[0]._auth.request("GET", "/devices")).value
-            assert next(item for item in devices if item["id"] == other_id)["status"] == "active"
-            assert next(item for item in devices if item["id"] == a[3].device_id)["status"] == "revoked"
+            # The revoked device's own login ends with it, so the peer reads the directory.
+            devices = (await b[0]._auth.request("GET", "/users/" + a[1] + "/devices")).value
+            assert [item["id"] for item in devices] == [other_id]
             assert (await b[0].messaging_view()).status is LifecycleStatus.CONNECTED
 
 

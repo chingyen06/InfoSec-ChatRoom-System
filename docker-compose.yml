@@ -14,7 +14,7 @@ services:
     build: ./server
     env_file: .env
     ports:
-      - "${SERVER_PORT:-8000}:8000"
+      - "127.0.0.1:${SERVER_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy

@@ -4,11 +4,14 @@
 
 ## 啟動
 
-1. 複製環境設定並修改密碼與 `JWT_SECRET`：
+1. 複製環境設定，修改 `POSTGRES_PASSWORD`，並將產生的亂數填入 `JWT_SECRET`：
 
    ```powershell
    Copy-Item .env.example .env
+   docker run --rm python:3.12-slim python -c "import secrets; print(secrets.token_hex(32))"
    ```
+
+   `JWT_SECRET` 空白、少於 32 字元或仍為 `change_me` 範例值時，Server 拒絕啟動。
 
 2. 啟動服務：
 
@@ -18,7 +21,30 @@
 
 3. 確認狀態：`http://localhost:${SERVER_PORT}/health/db`（預設 8000，可在 `.env` 修改 `SERVER_PORT`）。
 
+預設只接受本機連線，其他電腦無法以 HTTP 連入。
+
 互動式 API 文件：`/docs`。完整規格見 [docs/API.md](docs/API.md)。
+
+## 讓其他電腦連線（HTTPS）
+
+密碼與 token 不可經由未加密的網路傳送，遠端連線一律使用 HTTPS。
+
+1. 建立憑證，將 `192.168.1.20` 換成 Server 的 IP（可用 Git Bash 執行）：
+
+   ```bash
+   mkdir -p certs
+   MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=InfoSec-ChatRoom" -addext "subjectAltName=IP:192.168.1.20,DNS:localhost" -keyout certs/server.key -out certs/server.crt
+   ```
+
+2. 以 HTTPS 啟動，預設連接埠 8443（可用 `HTTPS_PORT` 調整）：
+
+   ```powershell
+   docker compose -f docker-compose.yml -f compose.https.yml up -d --build
+   ```
+
+3. 將 `certs/server.crt` 交給 Client 電腦，以環境變數 `SSL_CERT_FILE` 指定，伺服器網址填 `https://192.168.1.20:8443`。
+
+`certs/server.key` 只能留在 Server，`certs/` 已排除於版本控制。HTTPS 模式只提供 HTTPS，不適用於以 `http://server:8000` 連線的 `compose.member2.yml`。
 
 ## 常用指令
 

@@ -11,6 +11,7 @@ from app.database import Base, database
 from app.log_redaction import TokenRedactionFilter
 from app.migrations import SchemaMigrator
 from app.recovery_transfers import RecoveryCleaner
+from app.transport_security import HttpsRequiredMiddleware
 
 DESCRIPTION = """
 端對端加密聊天室後端。Server 只儲存與轉發 `ciphertext`，不解讀內容。
@@ -112,6 +113,7 @@ app = FastAPI(
     openapi_tags=TAGS,
     lifespan=lifespan,
 )
+app.add_middleware(HttpsRequiredMiddleware, plaintext_hosts=settings.plaintext_hosts)
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(devices.router)

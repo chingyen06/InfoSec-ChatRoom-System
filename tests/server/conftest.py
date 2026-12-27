@@ -9,7 +9,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 
-from app.main import app
+os.environ["HTTP_ALLOWED_HOSTS"] = "testserver,localhost,127.0.0.1"
+
+from app.main import app  # noqa: E402
 
 
 def b64(size: int) -> str:

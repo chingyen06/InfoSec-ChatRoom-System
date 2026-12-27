@@ -243,7 +243,7 @@ def test_device_revocation_closes_transfer_and_notifies_both(devices, uploaded, 
     assert_notice(devices.target_ws, "recovery_revoked", uploaded.grant_id)
     row = stored(uploaded.grant_id)
     assert (row.status, row.snapshot) == ("revoked", None)
-    assert revoked.get(uploaded.grant_id).status_code == 403
+    assert revoked.get(uploaded.grant_id).status_code == 401
     if role == "source":
         assert devices.target.get(uploaded.grant_id).status_code == 410
     else:
