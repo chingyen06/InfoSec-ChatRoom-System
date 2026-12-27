@@ -4,7 +4,7 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 
 ## 認證
 
-登入後取得 JWT（預設 60 分鐘有效），需認證的端點帶入 `Authorization: Bearer <token>`。WebSocket 以 query 帶入 `?token=<token>`。
+登入後取得 JWT（預設 60 分鐘有效），需認證的端點帶入 `Authorization: Bearer <token>`。WebSocket 以 query 帶入 `?token=<token>`，Server Log 會將其遮蔽為 `[REDACTED]`。
 
 錯誤回應格式：`{"detail": "<訊息>"}`。請求格式不符時回 422。
 

@@ -8,6 +8,7 @@ from app import models  # noqa: F401
 from app.api import auth, devices, health, messages, recovery
 from app.config import settings
 from app.database import Base, database
+from app.log_redaction import TokenRedactionFilter
 from app.migrations import SchemaMigrator
 from app.recovery_transfers import RecoveryCleaner
 
@@ -101,6 +102,8 @@ async def lifespan(app: FastAPI):
         with suppress(asyncio.CancelledError):
             await cleanup
 
+
+TokenRedactionFilter.install()
 
 app = FastAPI(
     title="InfoSec ChatRoom API",
