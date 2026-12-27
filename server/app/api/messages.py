@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from app.auth import get_current_user, token_service
+from app.auth import authenticate_token, get_current_user, token_service
 from app.connection_auth import DeviceAuthenticator
 from app.connections import WS_DEVICE_REVOKED, manager
 from app.database import database
@@ -171,12 +171,16 @@ class ConnectionHandler:
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: uuid.UUID | None = None):
-    user_id = token_service.decode(token)
-    if not user_id:
+    claims = token_service.decode(token)
+    if not claims:
         await websocket.close(code=WS_UNAUTHORIZED)
         return
+    user_id = claims.user_id
     if device_id is not None and not await run_in_threadpool(_is_active_device, user_id, device_id):
         await websocket.close(code=WS_DEVICE_REVOKED)
+        return
+    if not await run_in_threadpool(authenticate_token, token):
+        await websocket.close(code=WS_UNAUTHORIZED)
         return
 
     await websocket.accept()
@@ -186,7 +190,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
             manager.add(user_id, websocket)  # 沒有裝置身分，送出的 frame 一律被拒絕
         else:
             manager.add_pending(user_id, websocket, device_id, token)
-            if not await DeviceAuthenticator(websocket, user_id, device_id).run():
+            if not await DeviceAuthenticator(websocket, claims, device_id).run():
                 return
         await handler.serve()
     except WebSocketDisconnect:

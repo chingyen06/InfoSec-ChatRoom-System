@@ -42,6 +42,27 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 
 唯一限制：`(user_id, ed25519_public_key)`。
 
+## login_sessions
+
+每次登入一筆，`id` 即 JWT 的 `jti`；token 必須有對應的有效紀錄才會被接受。由 `create_all` 建立，不需要 migration；升級前核發的 token 沒有紀錄，需重新登入。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| id | UUID | 主鍵 |
+| user_id | UUID | FK users.id，已索引 |
+| created_at | timestamptz | 登入時間 |
+| expires_at | timestamptz | 到期時間，已索引；每次有人登入時刪除到期紀錄 |
+| revoked_at | timestamptz | 因撤銷裝置而失效的時間，未失效為 null |
+
+## login_session_devices
+
+以該次登入完成裝置認證的裝置。任一裝置被撤銷後，該次登入即失效。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| session_id | UUID | 主鍵之一，FK login_sessions.id（ON DELETE CASCADE） |
+| device_id | UUID | 主鍵之一，FK devices.id |
+
 ## device_challenges
 
 裝置認證（[API.md](API.md#裝置認證challenge-response)）的一次性 Challenge。由 `create_all` 建立，不需要 migration。
@@ -120,6 +141,8 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 
 ```
 users 1 ─── * devices
+users 1 ─── * login_sessions
+login_sessions * ─── * devices (login_session_devices)
 devices 1 ─── * device_challenges
 devices 1 ─── * recovery_transfers (source_device_id / target_device_id)
 devices 1 ─── * recovery_cancellations

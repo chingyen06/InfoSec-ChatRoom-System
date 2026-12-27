@@ -1,0 +1,9 @@
+services:
+  server:
+    environment:
+      UVICORN_SSL_CERTFILE: /certs/server.crt
+      UVICORN_SSL_KEYFILE: /certs/server.key
+    ports: !override
+      - "${HTTPS_PORT:-8443}:8000"
+    volumes:
+      - ./certs:/certs:ro
