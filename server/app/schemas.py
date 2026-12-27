@@ -92,7 +92,7 @@ class MessageSend(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: StrictInt = Field(default=1, ge=1, le=PROTOCOL_VERSION, description="1：Phase 1 明文，2：端對端加密信封")
+    version: StrictInt = Field(default=1, ge=1, le=PROTOCOL_VERSION, description="2：端對端加密信封；1（明文）已停用，回 `downgrade_rejected`")
     session_id: UUIDv4 | None = Field(default=None, description="version 2 必填，正規格式的 UUIDv4")
     recipient_id: CanonicalUUID
     recipient_device_id: CanonicalUUID | None = None

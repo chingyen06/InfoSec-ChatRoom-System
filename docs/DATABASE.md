@@ -68,7 +68,7 @@ PostgreSQL 16。Server 啟動時先以 SQLAlchemy `create_all` 建立缺少的�
 |---|---|---|
 | id | UUID | 主鍵 |
 | type | varchar(16) | `message`；`key_exchange` 僅存在於舊資料，新的金鑰協商封包不寫入 |
-| version | integer | 1：Phase 1 明文；2：端對端加密信封 |
+| version | integer | 2：端對端加密信封；1：明文，只存在於舊資料，Server 不再接受 |
 | session_id | UUID | version 2 訊息所屬的 Session（UUIDv4），已建立索引；version 1 與舊資料為 null |
 | sender_id | UUID | FK users.id |
 | recipient_id | UUID | FK users.id |
@@ -129,4 +129,4 @@ devices 1 ─── * messages (sender_device_id / recipient_device_id)
 
 ## Server 不持有的資料
 
-私鑰、Session Key、備份與歷史金鑰、明文訊息與備份、訊息與握手的 Ed25519 簽章驗證結果、金鑰協商封包。裝置認證的 Challenge 只保存隨機值與使用狀態，不保存簽章。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。
+私鑰、Session Key、備份與歷史金鑰、明文訊息（停用 `version` 1 前的舊資料除外）與明文備份、訊息與握手的 Ed25519 簽章驗證結果、金鑰協商封包。裝置認證的 Challenge 只保存隨機值與使用狀態，不保存簽章。Server 只儲存公鑰與密文信封；金鑰協商只在記憶體保留 `session_id` 對應的裝置路由（1 小時後失效），不保留封包內容。
