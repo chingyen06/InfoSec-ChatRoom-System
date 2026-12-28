@@ -9,7 +9,7 @@ from client.application.recovery_transfer import TransferReview
 def confirm_transfer(parent, review):
     if type(review) is not TransferReview:
         return False
-    history = "包含最近 30 天內的歷史副本" if review.history else "僅含原始密文"
+    history = "包含歷史副本，仍受原始 30 天保存期限與金鑰有效性限制" if review.history else "僅含原始密文信封"
     return messagebox.askyesno(
         "確認跨裝置移轉",
         f"請在兩台裝置上分別核對以下指紋。\n\n"

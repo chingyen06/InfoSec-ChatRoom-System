@@ -200,9 +200,13 @@ class RecoveryDialog:
             self.result.set(f"加密備份已建立：{value.backup_ref}\n共 {value.total} 筆，{value.bytes_written} bytes。")
         elif value.status == BackupStatus.PREVIEW_READY:
             self.preview_id = value.preview_id
-            self.result.set(f"檢查通過，尚未匯入：可新增 {value.inserted} 筆，重複 {value.skipped} 筆。\n確認後只恢復歷史信封，不會自動傳送。")
+            self.result.set(f"檢查通過，尚未匯入：可新增 {value.inserted} 筆密文信封，重複 {value.skipped} 筆。\n"
+                            "確認後不會自動傳送；信封筆數不代表可讀訊息數。\n"
+                            "歷史副本仍需可用金鑰且未超過原始 30 天保存期限；可讀／過期筆數未確認。")
         elif value.status == BackupStatus.RESTORED:
-            self.result.set(f"同裝置恢復完成：新增 {value.inserted} 筆，略過重複 {value.skipped} 筆。\n聊天內容仍需可用的歷史金鑰。")
+            self.result.set(f"同裝置恢復完成：新增 {value.inserted} 筆密文信封，略過重複 {value.skipped} 筆信封。\n"
+                            "聊天內容仍需可用的歷史金鑰；過期副本無法還原明文，保存期限不會延長。\n"
+                            "以上不是可讀訊息或過期副本的統計。")
             self.parent.refresh_conversations()
             self.parent.refresh_history()
         else:

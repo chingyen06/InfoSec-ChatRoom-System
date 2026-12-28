@@ -105,11 +105,16 @@ class RecoveryWindowTests(unittest.TestCase):
         dialog.preview_button.invoke()
         self.pump(lambda: not dialog.busy)
         self.assertIn("可新增 1 筆", dialog.result.get())
+        self.assertIn("密文信封", dialog.result.get())
+        self.assertIn("不代表可讀訊息數", dialog.result.get())
+        self.assertIn("可讀／過期筆數未確認", dialog.result.get())
         self.assertIsNotNone(dialog.preview_id)
         self.assertFalse(dialog.restore_button.instate(("disabled",)))
         dialog.restore_button.invoke()
         self.pump(lambda: not dialog.busy)
         self.assertIn("同裝置恢復完成", dialog.result.get())
+        self.assertIn("新增 1 筆密文信封", dialog.result.get())
+        self.assertIn("過期副本無法還原明文", dialog.result.get())
         self.assertTrue(dialog.restore_button.instate(("disabled",)))
         async def stored(app):
             with closing(app._database.connect()) as db:
