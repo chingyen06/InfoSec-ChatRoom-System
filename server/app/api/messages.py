@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
@@ -9,14 +10,17 @@ from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
 from app.auth import authenticate_token, get_current_user, token_service
+from app.config import settings
 from app.connection_auth import DeviceAuthenticator
 from app.connections import WS_DEVICE_REVOKED, WS_UNAUTHORIZED, manager
 from app.database import database
 from app.devices import DeviceService
 from app.frames import error_frame, ws_frame
 from app.key_exchange import KeyExchangeRelay, RelayTarget, handshake_registry
+from app.login_expiry import LoginExpiryWatcher
 from app.messages import MessageService, SaveResult
 from app.models import User
+from app.rate_limit import FramePacer
 from app.routing import ServiceError
 from app.schemas import (
     KeyExchangeSend,
@@ -28,6 +32,7 @@ from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
 logger = logging.getLogger(__name__)
+frame_pacer = FramePacer(settings.ws_frames_per_second, settings.ws_frame_burst)
 
 
 @router.get(
@@ -106,6 +111,10 @@ class ConnectionHandler:
             event = await self._websocket.receive()
             if event["type"] == "websocket.disconnect" or self._websocket.application_state != WebSocketState.CONNECTED:
                 return  # 等待期間連線已被撤銷流程關閉時，不再處理剛收到的 frame
+            if delay := frame_pacer.reserve((self._user_id, self._device_id)):
+                await asyncio.sleep(delay)
+                if self._websocket.application_state != WebSocketState.CONNECTED:
+                    return
             await self.handle(event.get("text"))
 
     async def handle(self, raw_text: str | None) -> None:
@@ -183,6 +192,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
 
     await websocket.accept()
     handler = ConnectionHandler(websocket, user_id, device_id)
+    expiry = asyncio.create_task(LoginExpiryWatcher(manager, websocket, claims).run())
     try:
         if device_id is None:
             manager.add(user_id, websocket, login_id=claims.session_id)  # 沒有裝置身分，送出的 frame 一律被拒絕
@@ -194,4 +204,5 @@ async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: u
     except WebSocketDisconnect:
         pass
     finally:
+        expiry.cancel()
         manager.remove(user_id, websocket)
