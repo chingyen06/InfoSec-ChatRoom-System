@@ -67,6 +67,7 @@ class HandshakeService:
         self._incoming_handler = None
         self._closed = False
         self._sessions, self._timers, self._ready = {}, {}, set()
+        self._denied_peers = set()
 
     @property
     def context(self):
@@ -75,7 +76,21 @@ class HandshakeService:
     def session_snapshots(self):
         """Application-loop metadata; actual sends always recheck core state."""
         self._check()
-        return tuple(self._sessions.values())
+        return tuple(item for item in self._sessions.values()
+                     if (item.peer_user_id, item.peer_device_id) not in self._denied_peers)
+
+    def prevent_peer(self, user, device):
+        """Fence one peer now; draining its crypto must not cancel the adapter."""
+        peer = normalize_uuid(user), normalize_uuid(device)
+        self._denied_peers.add(peer)
+        self._keys.remove(*peer)
+        for sid, item in self._sessions.items():
+            if (item.peer_user_id, item.peer_device_id) == peer:
+                self._ready.discard(sid)
+
+    def _check_peer(self, user, device):
+        if (user, device) in self._denied_peers:
+            raise HandshakeError(HandshakeFailure.UNTRUSTED)
 
     def set_message_router(self, router):
         """Install one async pre-crypto router (True consumes, False passes).
@@ -118,6 +133,7 @@ class HandshakeService:
     async def _validate_plaintext(self, event):
         self._check()
         peer = (event.header.sender_id, event.header.sender_device_id)
+        self._check_peer(*peer)
         lapsed = self._keys.resolve_key(self.context.scope, *peer) is None
         if event.header.session_id not in self._ready or lapsed:
             await self._invalidate_peer(*peer, HandshakeFailure.TRUST_UNCONFIRMED if lapsed
@@ -221,7 +237,7 @@ class HandshakeService:
         approved = await self._security.confirm_key(scope, current)
         async with self._order:
             self._check()
-            if (self._renewals.get(peer) is not task
+            if (peer in self._denied_peers or self._renewals.get(peer) is not task
                     or current.x25519_public_key != pinned.x25519_public_key
                     or current.ed25519_public_key != pinned.ed25519_public_key
                     or not self._keys.matches(current, approved)):
@@ -275,6 +291,7 @@ class HandshakeService:
                 await self._invalidate_peer(peer.user.id, device_id)
             raise HandshakeError(HandshakeFailure.PEER_UNAVAILABLE)
         candidate = peer.candidate
+        self._check_peer(candidate.user_id, device_id)
         if candidate.username != username or candidate.device_id != device_id:
             raise HandshakeError(HandshakeFailure.UNTRUSTED)
         try:
@@ -286,6 +303,7 @@ class HandshakeService:
             await self._invalidate_peer(candidate.user_id, device_id)
             raise HandshakeError(HandshakeFailure.PROVIDER_FAILED) from None
         self._check()
+        self._check_peer(candidate.user_id, device_id)
         if approved is None or not self._keys.matches(candidate, approved):
             await self._invalidate_peer(candidate.user_id, device_id)
             raise HandshakeError(HandshakeFailure.UNTRUSTED if approved is None else HandshakeFailure.KEY_MISMATCH)
@@ -294,6 +312,7 @@ class HandshakeService:
             await self._invalidate_peer(candidate.user_id, device_id, HandshakeFailure.TRUST_UNCONFIRMED)
         elif not self._keys.matches(candidate, previous):
             await self._invalidate_peer(candidate.user_id, device_id)
+        self._check_peer(candidate.user_id, device_id)
         self._keys.install(candidate, approved)
         binding = candidate.user_id, device_id
         previous_task = self._renewals.get(binding)
@@ -326,11 +345,16 @@ class HandshakeService:
             if sid in self._sessions and sid not in self._ready:
                 await self._fail_session(sid, HandshakeFailure.TIMEOUT)
 
-    async def _send(self, sid, raw, *, retire_session=True):
+    async def _send(self, sid, raw, *, retire_session=True, peer=None):
         self._check()
+        if peer is None:
+            snapshot = self._sessions[sid]
+            peer = snapshot.peer_user_id, snapshot.peer_device_id
+        self._check_peer(*peer)
         try:
             await asyncio.wait_for(self._transport.send_frame(raw), self._send_timeout)
             self._check()
+            self._check_peer(*peer)
         except (StaleOperationError, HandshakeError):
             raise
         except asyncio.CancelledError:
@@ -361,6 +385,7 @@ class HandshakeService:
                 self._timers[sid].add_done_callback(self._consume)
             if event.outgoing_frame is not None:
                 await self._send(sid, event.outgoing_frame)
+            self._check_peer(snapshot.peer_user_id, snapshot.peer_device_id)
             if snapshot.state == "active":
                 self._ready.add(sid)
                 self._cancel_timer(sid)
@@ -425,9 +450,11 @@ class HandshakeService:
 
     async def _require_ready(self, sid, user, device):
         self._check()
+        self._check_peer(user, device)
         if sid not in self._ready:
             raise HandshakeError(HandshakeFailure.NOT_READY)
         info = await self._bridge.get_session_info(sid)
+        self._check_peer(user, device)
         if (info.state != "active" or (info.peer_user_id, info.peer_device_id) != (user, device)
                 or self._keys.resolve_key(self.context.scope, user, device) is None):
             await self._fail_session(sid, HandshakeFailure.NOT_READY)
@@ -437,8 +464,10 @@ class HandshakeService:
         """Prepare only. M2-13 must persist this exact frame before sending it."""
         async with self._order:
             await self._require_ready(session_id, peer_user_id, peer_device_id)
-            return await self._bridge.encrypt_for_peer(session_id=session_id, peer_user_id=peer_user_id,
-                                                       peer_device_id=peer_device_id, plaintext=plaintext)
+            prepared = await self._bridge.encrypt_for_peer(session_id=session_id, peer_user_id=peer_user_id,
+                                                           peer_device_id=peer_device_id, plaintext=plaintext)
+            self._check_peer(peer_user_id, peer_device_id)
+            return prepared
 
     async def close_session(self, session_id):
         sid = normalize_uuid(session_id)
@@ -452,6 +481,7 @@ class HandshakeService:
 
     async def invalidate_peer(self, peer_user_id, peer_device_id):
         user, device = normalize_uuid(peer_user_id), normalize_uuid(peer_device_id)
+        self.prevent_peer(user, device)
         async with self._order:
             self._check()
             await self._invalidate_peer(user, device)
@@ -508,7 +538,8 @@ class HandshakeService:
             if not candidates:
                 raise HandshakeError(HandshakeFailure.NOT_READY)
             await self._require_ready(candidates[-1], frame.peer_user_id, frame.peer_device_id)
-            await self._send(frame.session_id, frame.raw_frame, retire_session=frame.session_id in self._sessions)
+            await self._send(frame.session_id, frame.raw_frame, retire_session=frame.session_id in self._sessions,
+                             peer=(frame.peer_user_id, frame.peer_device_id))
 
     async def _shutdown(self):
         self._closed = True

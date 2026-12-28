@@ -58,6 +58,7 @@ class OutboxService:
                  confirmation_timeout=15, max_unsaved=64, event_sink=None, delivery_guard=None, archive=None):
         self._archive = archive
         self._pending_archive = {}
+        self._pending_peers, self._timer_peers, self._denied_peers = {}, {}, set()
         if (type(context) is not ContextStamp or context.device_id is None or context.scope != repository.scope
                 or not callable(is_current) or type(confirmation_timeout) not in (int, float)
                 or not math.isfinite(confirmation_timeout) or not 0 < confirmation_timeout <= 300
@@ -83,9 +84,38 @@ class OutboxService:
         if not self._guard(self.context):
             self._unsaved.clear()
             self._pending_archive.clear()
+            self._pending_peers.clear()
             raise StaleOperationError()
         if self._closed:
             raise ApplicationContractError("Outbox connection owner has been closed")
+
+    def _check_peer(self, user, device, *, replay=False):
+        self._check()
+        if ((user, device) in self._denied_peers or self._delivery_guard is not None
+                and not self._delivery_guard(self.context, user, device, replay=replay)):
+            raise RevocationBlocked()
+
+    def prevent_peer(self, user, device):
+        """Drop only this peer's transient work; durable ciphertext is retained."""
+        peer = normalize_uuid(user), normalize_uuid(device)
+        self._denied_peers.add(peer)
+        for local_id, frame in tuple(self._unsaved.items()):
+            if (frame.peer_user_id, frame.peer_device_id) == peer:
+                self._unsaved.pop(local_id, None)
+        for local_id, target in tuple(self._pending_peers.items()):
+            if target == peer:
+                self._pending_peers.pop(local_id, None)
+                self._pending_archive.pop(local_id, None)
+        for local_id, target in tuple(self._timer_peers.items()):
+            if target == peer:
+                self._cancel_timer(local_id)
+
+    async def invalidate_peer(self, user, device):
+        self.prevent_peer(user, device)
+        # Wait for already-started crypto/storage without cancelling its owner.
+        async with self._lock:
+            self._check()
+            self.prevent_peer(user, device)
 
     @staticmethod
     def _id(value):
@@ -111,6 +141,7 @@ class OutboxService:
 
     async def _save(self, local_id):
         frame = self._unsaved[local_id]
+        self._check_peer(frame.peer_user_id, frame.peer_device_id)
         try:
             row = await self._storage(lambda: self._repository.enqueue(local_id, frame))
         except OutboxConflictError:
@@ -125,6 +156,7 @@ class OutboxService:
         local_id = self._id(local_id)
         async with self._lock:
             self._check()
+            self._check_peer(peer_user_id, peer_device_id)
             try:
                 previous = await self._get(local_id)
             except LocalDatabaseError:
@@ -138,11 +170,12 @@ class OutboxService:
                     session_id=session_id, peer_user_id=peer_user_id, peer_device_id=peer_device_id, plaintext=plaintext,
                 )
                 self._check()
+                self._check_peer(peer_user_id, peer_device_id)
                 inspect_prepared(prepared)
                 if (prepared.context, prepared.session_id, prepared.peer_user_id, prepared.peer_device_id) != (
                         self.context, session_id, peer_user_id, peer_device_id):
                     raise ApplicationContractError("Prepared ciphertext belongs to a different send intent")
-            except StaleOperationError:
+            except (StaleOperationError, RevocationBlocked):
                 raise
             except HandshakeError:
                 return self._result(local_id, SendStatus.NOT_READY)
@@ -152,9 +185,12 @@ class OutboxService:
             del plaintext
             if ticket is not None:
                 if len(self._pending_archive) >= 64:
-                    self._pending_archive.pop(next(iter(self._pending_archive)))
+                    oldest = next(iter(self._pending_archive))
+                    self._pending_archive.pop(oldest)
+                    self._pending_peers.pop(oldest, None)
                     self._archive.failed = True
                 self._pending_archive[local_id] = ticket
+                self._pending_peers[local_id] = (peer_user_id, peer_device_id)
             self._unsaved[local_id] = prepared
             row = await self._save(local_id)
             if row is None:
@@ -177,6 +213,7 @@ class OutboxService:
             return await self._attempt(row, replay=True)
 
     def _cancel_timer(self, local_id):
+        self._timer_peers.pop(local_id, None)
         task = self._timers.pop(local_id, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -198,6 +235,7 @@ class OutboxService:
         finally:
             if self._timers.get(row.local_id) is asyncio.current_task():
                 self._timers.pop(row.local_id, None)
+                self._timer_peers.pop(row.local_id, None)
 
     async def _unknown(self, row, *, reason="send_unknown"):
         return await self._storage(lambda: self._repository.mark_unknown(
@@ -222,6 +260,7 @@ class OutboxService:
         timer = asyncio.create_task(self._confirmation_expired(row))
         timer.add_done_callback(self._consume)
         self._timers[row.local_id] = timer
+        self._timer_peers[row.local_id] = (row.peer_id, row.recipient_device_id)
         try:
             frame = row.prepared_for(self.context)
             if replay:
@@ -246,10 +285,7 @@ class OutboxService:
         return self._result(row.local_id, SendStatus.AWAITING_CONFIRMATION, row)
 
     def _check_delivery(self, row, replay):
-        self._check()
-        if self._delivery_guard is not None and not self._delivery_guard(
-                self.context, row.peer_id, row.recipient_device_id, replay=replay):
-            raise RevocationBlocked()
+        self._check_peer(row.peer_id, row.recipient_device_id, replay=replay)
 
     async def inspect(self, local_id):
         self._check()
@@ -272,6 +308,7 @@ class OutboxService:
             if receipt.status in (EchoStatus.CONFIRMED, EchoStatus.DUPLICATE):
                 self._cancel_timer(receipt.local_id)
                 ticket = self._pending_archive.pop(receipt.local_id, None)
+                self._pending_peers.pop(receipt.local_id, None)
                 if ticket is not None and receipt.status == EchoStatus.CONFIRMED:
                     await self._archive.commit(ticket, local_id=receipt.local_id, echo=frame.raw_frame)
                     self._check()
@@ -303,6 +340,8 @@ class OutboxService:
             self._messenger.clear_message_router(self.route_frame)
         self._unsaved.clear()
         self._pending_archive.clear()
+        self._pending_peers.clear()
+        self._timer_peers.clear()
         timers = tuple(self._timers.values())
         self._timers.clear()
         for timer in timers:

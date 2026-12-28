@@ -49,6 +49,7 @@ class HistoryRow:
     security: str
     sequence: int | None
     session_id: str | None
+    peer_device_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -618,6 +619,7 @@ class BrowserApplication:
                     envelope.id, data["created_at"],
                     "送出" if envelope.sender_id == context.scope.account_id else "收到",
                     data["type"], security, data["sequence"], envelope.session_id,
+                    data["recipient_device_id"] if envelope.sender_id == context.scope.account_id else data["sender_device_id"],
                 ))
             return HistoryPage(peer_id, tuple(rows), page.next_cursor)
 

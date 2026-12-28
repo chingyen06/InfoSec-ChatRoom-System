@@ -50,6 +50,7 @@ class ReceiveService:
         self._guard, self._sink = is_current, event_sink
         self._limit, self._bytes_limit = max_buffered, max_buffer_bytes
         self._completions, self._inputs = {}, {}
+        self._denied_peers, self._input_peers = set(), {}
         self._lock = asyncio.Lock()
         self._closed = False
         self._storage_work = StorageWork()
@@ -63,6 +64,27 @@ class ReceiveService:
     def _clear(self):
         self._completions.clear()
         self._inputs.clear()
+        self._input_peers.clear()
+
+    @staticmethod
+    def _peer(envelope):
+        data = envelope.to_message_out()
+        return data["sender_id"], data["sender_device_id"]
+
+    def _blocked(self, envelope):
+        return self._peer(envelope) in self._denied_peers
+
+    def prevent_peer(self, user, device):
+        """Fence delivery immediately, including a decrypt currently in flight."""
+        peer = normalize_uuid(user), normalize_uuid(device)
+        self._denied_peers.add(peer)
+        for message_id, item in tuple(self._completions.items()):
+            if self._peer(item.envelope) == peer:
+                self._completions.pop(message_id, None)
+        for message_id, target in tuple(self._input_peers.items()):
+            if target == peer:
+                self._inputs.pop(message_id, None)
+                self._input_peers.pop(message_id, None)
 
     def _check(self):
         if self._closed or not self._guard(self.context):
@@ -129,6 +151,8 @@ class ReceiveService:
         envelope, message_id = candidate.envelope, candidate.envelope.id
         async with self._lock:
             self._check()
+            if self._blocked(envelope):
+                return self._notify(ReceiveStatus.IGNORED, message_id)
             previous_input = self._inputs.get(message_id)
             if previous_input is not None:
                 previous = await self._storage(lambda: inspect_incoming(self.context, previous_input.raw_frame))
@@ -139,13 +163,19 @@ class ReceiveService:
             except MessageConflictError:
                 return self._notify(ReceiveStatus.CONFLICT, message_id)
             except LocalDatabaseError:
+                if self._blocked(envelope):
+                    return self._notify(ReceiveStatus.IGNORED, message_id)
                 if message_id in self._completions:
                     return self._notify(ReceiveStatus.STATE_SAVE_FAILED, message_id)
                 if self._room(message_id, self._size(frame.raw_frame)):
                     self._inputs[message_id] = frame
+                    self._input_peers[message_id] = self._peer(envelope)
                     return self._notify(ReceiveStatus.PENDING_SAVE_FAILED, message_id)
                 return self._notify(ReceiveStatus.BUFFER_FULL, message_id)
             self._inputs.pop(message_id, None)
+            self._input_peers.pop(message_id, None)
+            if self._blocked(envelope):
+                return self._notify(ReceiveStatus.IGNORED, message_id)
             if message_id in self._completions:
                 return await self._finish(message_id)
             status = self._known_status(record)
@@ -160,9 +190,13 @@ class ReceiveService:
                 return self._notify(ReceiveStatus.PENDING_SAVE_FAILED, message_id)
             if not claimed:
                 return self._notify(ReceiveStatus.RECOVERY_REQUIRED, message_id)
+            if self._blocked(envelope):
+                return self._notify(ReceiveStatus.IGNORED, message_id)
             try:
                 event = await self._messenger.verify_incoming(frame)
                 self._check()
+                if self._blocked(envelope):
+                    return self._notify(ReceiveStatus.IGNORED, message_id)
                 if not self._matches(event, frame, envelope) or len(event.plaintext) > candidate.plaintext_bound:
                     completion = _Completion(envelope, ReceiveCompletion.UNCERTAIN)
                 else:
@@ -187,26 +221,37 @@ class ReceiveService:
             except Exception:
                 self._check()
                 completion = _Completion(envelope, ReceiveCompletion.UNCERTAIN)
+            if self._blocked(envelope):
+                return self._notify(ReceiveStatus.IGNORED, message_id)
             self._completions[message_id] = completion
             return await self._finish(message_id)
 
     async def _finish(self, message_id):
         proof = self._completions[message_id]
+        if self._blocked(proof.envelope):
+            self._completions.pop(message_id, None)
+            return self._notify(ReceiveStatus.IGNORED, message_id)
         try:
             await self._storage(lambda: self._repository.complete(self.context.device_id, proof.envelope, proof.completion))
         except MessageConflictError:
             self._completions.pop(message_id, None)
             return self._notify(ReceiveStatus.CONFLICT, message_id)
         except LocalDatabaseError:
+            if self._blocked(proof.envelope):
+                return self._notify(ReceiveStatus.IGNORED, message_id)
             return self._notify(ReceiveStatus.STATE_SAVE_FAILED, message_id)
         # Remove BEFORE delivery. publish() may enqueue then raise; attempting it
         # again could duplicate plaintext. A durable verification is not a read.
         self._completions.pop(message_id, None)
         self._check()
+        if self._blocked(proof.envelope):
+            return self._notify(ReceiveStatus.IGNORED, message_id)
         if proof.event is not None:
             if proof.archive is not None:
                 await self._archive.commit(proof.archive, proof.envelope)
                 self._check()
+                if self._blocked(proof.envelope):
+                    return self._notify(ReceiveStatus.IGNORED, message_id)
             try:
                 self._sink.publish(proof.event)
             except Exception:
@@ -270,9 +315,11 @@ class ReceiveService:
                 candidate = await self._storage(lambda: inspect_incoming(self.context, frame.raw_frame))
                 if candidate.envelope is not None and candidate.envelope.session_id in retired:
                     self._inputs.pop(message_id, None)
+                    self._input_peers.pop(message_id, None)
 
     async def invalidate_peer(self, peer_user_id, peer_device_id):
         """Discard only that peer's buffered results after an explicit untrust."""
+        self.prevent_peer(peer_user_id, peer_device_id)
         async with self._lock:
             self._check()
             for message_id, item in tuple(self._completions.items()):
@@ -285,3 +332,4 @@ class ReceiveService:
                     data = candidate.envelope.to_message_out()
                     if (data["sender_id"], data["sender_device_id"]) == (peer_user_id, peer_device_id):
                         self._inputs.pop(message_id, None)
+                        self._input_peers.pop(message_id, None)

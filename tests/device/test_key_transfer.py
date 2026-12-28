@@ -212,7 +212,7 @@ def test_history(pair, packets, vault_root):
 def test_relay_contract(flow, tmp_path):
     from io import BytesIO
     from client.application.context import LoginContext
-    from client.config import ClientSettings
+    from client.config import ClientSettings, ConfigurationError
     from client.device._recovery_wire import digest
     from client.transport.http_client import HttpClient, HttpResponseError, HttpTransportError
     from client.transport.recovery_relay import RecoveryRelay, _LIMIT
@@ -258,8 +258,12 @@ def test_relay_contract(flow, tmp_path):
 
     source = RecoveryRelay(http, login(f.a, "source"), f.a.endpoint)
     target = RecoveryRelay(http, login(f.b, "target"), f.b.endpoint)
+    # Settings refuse remote plaintext. They allow loopback, which the relay must still refuse.
+    with pytest.raises(ConfigurationError):
+        replace(settings, rest_url="http://chat.test", ws_url="ws://chat.test/ws")
+    loopback = HttpClient(replace(settings, rest_url="http://127.0.0.1", ws_url="ws://127.0.0.1/ws"))
     with pytest.raises(Denied):
-        RecoveryRelay(HttpClient(replace(settings, rest_url="http://chat.test")), login(f.a, "source"), f.a.endpoint)
+        RecoveryRelay(loopback, login(f.a, "source"), f.a.endpoint)
     with pytest.raises(Denied):
         run(source.receive(terms))
     with pytest.raises(Denied):

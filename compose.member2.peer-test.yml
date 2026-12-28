@@ -1,0 +1,6 @@
+# Disposable test only; overlay tests/device/compose.recovery.yml with a fresh project.
+services:
+  acceptance:
+    environment:
+      M2_PEER_REVOCATION_TLS_FIXTURE: "1"
+    entrypoint: ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-s", "--tb=short", "tests/member2_backend/peer_revocation_live.py"]

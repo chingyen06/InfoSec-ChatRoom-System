@@ -9,6 +9,7 @@ from unittest.mock import patch
 from client.application.auth import StaleOperationError
 from client.application.context import ApplicationContractError, LoginContext
 from client.application.outbox import OutboxService, SendStatus
+from client.application.revocation_policy import RevocationBlocked
 from client.domain.context import AccountScope
 from client.storage.database import LocalDatabase
 from client.storage.migrations import LocalDatabaseError
@@ -65,6 +66,43 @@ class FakeMessenger:
 
 
 class OutboxSendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_peer_revocation_during_prepare_discards_late_result_without_cancelling_crypto(self):
+        self.messenger.block_prepare = True
+        sending = asyncio.create_task(self.send())
+        await asyncio.wait_for(self.messenger.started.wait(), 2)
+        self.service.prevent_peer(BOB, PEER_DEVICE)
+        draining = asyncio.create_task(self.service.invalidate_peer(BOB, PEER_DEVICE))
+        await asyncio.sleep(0)
+        self.assertFalse(sending.done())
+        self.assertFalse(draining.done())
+        self.messenger.release.set()
+        with self.assertRaises(RevocationBlocked):
+            await sending
+        await draining
+        self.assertFalse(sending.cancelled())
+        self.assertEqual((self.service._unsaved, self.service._pending_archive, self.messenger.sent), ({}, {}, []))
+        self.assertIsNone(self.repository.get(self.local_id, DEVICE))
+
+    async def test_unrelated_revocation_preserves_inflight_send_and_only_cancels_target_timer(self):
+        self.messenger.block_prepare = True
+        sending = asyncio.create_task(self.send())
+        await asyncio.wait_for(self.messenger.started.wait(), 2)
+        self.service.prevent_peer(str(uuid.uuid4()), str(uuid.uuid4()))
+        self.messenger.release.set()
+        result = await sending
+        self.assertEqual(result.status, SendStatus.AWAITING_CONFIRMATION)
+        timer = self.service._timers[self.local_id]
+        self.service.prevent_peer(str(uuid.uuid4()), str(uuid.uuid4()))
+        self.assertIs(self.service._timers[self.local_id], timer)
+        before = self.repository.get(self.local_id, DEVICE)
+        self.service.prevent_peer(BOB, PEER_DEVICE)
+        self.assertNotIn(self.local_id, self.service._timers)
+        with self.assertRaises(RevocationBlocked):
+            await self.service.retry(self.local_id)
+        after = self.repository.get(self.local_id, DEVICE)
+        self.assertEqual((before.frame_json, before.attempt_count, before.state),
+                         (after.frame_json, after.attempt_count, after.state))
+
     async def asyncSetUp(self):
         self.loop_errors = []
         asyncio.get_running_loop().set_exception_handler(lambda loop, error: self.loop_errors.append(error))

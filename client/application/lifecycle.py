@@ -21,7 +21,7 @@ from client.application.events import ConnectionChanged, ConnectionState, Failur
 from client.application.handshake_events import HandshakeFailure, HandshakeIssue
 from client.application.handshakes import HandshakeService
 from client.application.identity import DeviceIdentity
-from client.application.messaging_events import PlaintextReceived, RemoteNotice
+from client.application.messaging_events import HandshakeProgress, PlaintextReceived, RemoteNotice
 from client.application.receive_events import ReceiveOutcome
 from client.application.outbox import OutboxService
 from client.application.receiving import ReceiveService
@@ -488,23 +488,34 @@ class MessagingLifecycle:
         if self._failed:
             raise ApplicationContractError("Retired messaging resources have not closed")
 
-    async def invalidate_peer(self, peer_user_id, peer_device_id, *, stop_runtime=False):
+    async def invalidate_peer(self, peer_user_id, peer_device_id, *, stop_runtime=False, origin=None):
         """Explicit verified trust change; never call from an unsigned notice."""
-        if stop_runtime and self._run is None:
-            normalize_uuid(peer_user_id), normalize_uuid(peer_device_id)
-            await self.stop()
+        peer = normalize_uuid(peer_user_id), normalize_uuid(peer_device_id)
+        self.prevent_peer(*peer, origin=origin)
+        if self._run is None or origin is not None and self._run.context != origin:
             return
         run = self._active()
-        peer = normalize_uuid(peer_user_id), normalize_uuid(peer_device_id)
-        run.denied_peers.add(peer)
-        run.runtime_id = str(uuid.uuid4())
-        self._discard_plaintext(run, lambda event: (event.header.sender_id, event.header.sender_device_id) == peer)
         if stop_runtime:
             self.prevent_traffic()
             await self._drain()
             return
         await self._invoke(run, lambda: run.handshake.invalidate_peer(*peer))
         await self._invoke(run, lambda: run.receiving.invalidate_peer(*peer))
+        await self._invoke(run, lambda: run.outbox.invalidate_peer(*peer))
+
+    def prevent_peer(self, peer_user_id, peer_device_id, *, origin=None):
+        """Logical per-peer fence; keep other operations' runtime identity valid."""
+        peer = normalize_uuid(peer_user_id), normalize_uuid(peer_device_id)
+        run = self._run
+        if run is None or origin is not None and run.context != origin or not run.accepts(run.context):
+            return
+        run.denied_peers.add(peer)
+        self._discard_plaintext(run, lambda event: (event.header.sender_id, event.header.sender_device_id) == peer)
+        run.events = deque(event for event in run.events if not isinstance(event, HandshakeProgress)
+                           or (event.session.peer_user_id, event.session.peer_device_id) != peer)
+        for service in (run.handshake, run.receiving, run.outbox):
+            if service is not None:
+                service.prevent_peer(*peer)
 
     async def cleanup_inactive(self):
         run = self._active()

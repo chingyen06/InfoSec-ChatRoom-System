@@ -97,6 +97,8 @@ class ChatState:
         self.receive_status = OrderedDict()
         self.outbox = {}
         self.text = OrderedDict()
+        self.text_peers = {}
+        self.denied_peers, self.denied_sessions = set(), set()
 
     def bind(self, runtime_id):
         changed = self.runtime_id != runtime_id
@@ -104,21 +106,41 @@ class ChatState:
             self.reset(runtime_id)
         return changed
 
-    def remember(self, identifier, text):
+    def remember(self, identifier, text, *, peer=None):
         self.text.pop(identifier, None)
+        self.text_peers.pop(identifier, None)
+        if peer in self.denied_peers:
+            return
         cost = len(text.encode("utf-8", errors="replace"))
         if cost > 2 * 1024 * 1024:
             return
         while self.text and (len(self.text) >= 64 or sum(len(value.encode("utf-8", errors="replace"))
                                                       for value in self.text.values()) + cost > 2 * 1024 * 1024):
-            self.text.popitem(last=False)
+            oldest, _ = self.text.popitem(last=False)
+            self.text_peers.pop(oldest, None)
         self.text[identifier] = text
+        if peer is not None:
+            self.text_peers[identifier] = peer
+
+    def forget_peer(self, user, device):
+        peer = user, device
+        self.denied_peers.add(peer)
+        for sid, item in tuple(self.sessions.items()):
+            if (item.peer_user_id, item.peer_device_id) == peer:
+                self.denied_sessions.add(sid)
+                self.sessions.pop(sid, None)
+        for identifier, target in tuple(self.text_peers.items()):
+            if target == peer:
+                self.text.pop(identifier, None)
+                self.text_peers.pop(identifier, None)
 
     def apply(self, event):
         if isinstance(event, HandshakeProgress):
-            self.sessions[event.session.session_id] = event.session
+            if (event.session.peer_user_id, event.session.peer_device_id) not in self.denied_peers:
+                self.sessions[event.session.session_id] = event.session
         if isinstance(event, PlaintextReceived):
-            self.remember(event.unsigned_server_id, event.plaintext.decode("utf-8", errors="replace"))
+            self.remember(event.unsigned_server_id, event.plaintext.decode("utf-8", errors="replace"),
+                          peer=(event.header.sender_id, event.header.sender_device_id))
 
     def receive(self, message_id, status):
         if message_id is not None:

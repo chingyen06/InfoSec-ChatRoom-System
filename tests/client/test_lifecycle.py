@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from client.application.auth import AuthenticationRequired, StaleOperationError
+from client.application.handshakes import HandshakeError
 from client.application.context import ApplicationContractError
 from client.application.directory import DirectoryService
 from client.application.events import ConnectionChanged, ConnectionState, FailureCode, FrameReceived, OperationFailed
@@ -100,6 +101,55 @@ class LifecycleFixture:
                     if isinstance(event, ReceiveOutcome) and event.status == ReceiveStatus.DELIVERED)
 
 class LifecycleTests(LifecycleFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_peer_invalidation_waits_for_crypto_and_does_not_retire_shared_adapter(self):
+        sid = await self.establish()
+        run, runtime_id = self.owner._run, self.owner.view.runtime_id
+        adapter = self.security.adapters[-1]
+        entered, release = threading.Event(), threading.Event()
+        original = adapter.encrypt_for_peer
+        def delayed(**intent):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("Crypto fixture not released")
+            return original(**intent)
+        with patch.object(adapter, "encrypt_for_peer", delayed), patch.object(adapter, "close", wraps=adapter.close) as close:
+            sending = asyncio.create_task(self.owner.send(local_id=str(uuid.uuid4()), session_id=sid,
+                peer_user_id=BOB, peer_device_id=PEER_DEVICE, plaintext=SECRET))
+            try:
+                await self.harness.until(entered.is_set)
+                self.owner.prevent_peer(BOB, PEER_DEVICE)
+                draining = asyncio.create_task(self.owner.invalidate_peer(BOB, PEER_DEVICE))
+                await asyncio.sleep(0)
+                self.assertFalse(sending.done())
+                self.assertFalse(draining.done())
+                self.assertTrue(run.alive)
+                self.assertEqual(self.owner.view.runtime_id, runtime_id)
+            finally:
+                release.set()
+            await sending
+            await draining
+            close.assert_not_called()
+        self.assertFalse(run.handshake._bridge._closed)
+        self.assertEqual(adapter.get_session_info(sid).state.value, "closed")
+        self.assertEqual(OutboxRepository(self.database, self.context.scope).list_items(DEVICE), ())
+
+    async def test_peer_preparation_cannot_install_late_approval_after_revocation(self):
+        await self.start()
+        self.security.delayed = True
+        preparing = asyncio.create_task(self.owner.prepare_peer("bob", PEER_DEVICE))
+        try:
+            await asyncio.wait_for(self.security.started.wait(), 2)
+            self.owner.prevent_peer(BOB, PEER_DEVICE)
+        finally:
+            self.security.release.set()
+        with self.assertRaises(HandshakeError):
+            await preparing
+        await self.owner.invalidate_peer(BOB, PEER_DEVICE)
+        service = self.owner._run.handshake
+        self.assertFalse(service._keys._entries)
+        self.assertFalse(service._renewals)
+        self.assertFalse(service._bridge._closed)
+
     async def test_missing_formal_provider_never_opens_socket_or_generates_identity(self):
         self.owner._security = None
         view = await self.owner.start(self.settings)
@@ -234,7 +284,7 @@ class LifecycleTests(LifecycleFixture, unittest.IsolatedAsyncioTestCase):
         message_id = await self.peer_message(sid)
         old_view = self.owner.view
         await self.owner.invalidate_peer(BOB, PEER_DEVICE)
-        self.assertNotEqual(self.owner.view.runtime_id, old_view.runtime_id)
+        self.assertEqual(self.owner.view.runtime_id, old_view.runtime_id)
         self.assertEqual(self.security.adapters[-1].get_session_info(sid).state.value, "closed")
         self.assertEqual((await self.owner.local_content(message_id)).value.status, ContentStatus.MISSING_KEYS)
         self.assertFalse(any(isinstance(event, PlaintextReceived) for event in self.owner.drain_events()))

@@ -107,9 +107,13 @@ class TransferWindow:
         elif self.stage == "sent":
             self.options("已上傳。請等待新裝置完成還原。現在取消會撤回尚未使用的授權。", ("完成並關閉", "finish"))
         elif self.stage == "restore":
-            self.options(f"可新增 {result.count} 筆訊息。尚未匯入。" + omitted_text(result.omitted), ("確認匯入", "restore"))
+            self.options(f"可新增 {result.count} 筆密文信封，尚未匯入；這不是可讀訊息數。\n"
+                         "歷史副本仍需可用金鑰且未超過原始 30 天保存期限；可讀／過期筆數未確認。"
+                         + omitted_text(result.omitted), ("確認匯入", "restore"))
         else:
-            self.options(f"已匯入 {result.count} 筆訊息。" + omitted_text(result.omitted) if self.stage == "done" else
+            self.options(f"已匯入 {result.count} 筆密文信封；這不是可讀訊息數。\n"
+                         "過期副本無法還原明文，保存期限不會延長；可讀／過期筆數未確認。"
+                         + omitted_text(result.omitted) if self.stage == "done" else
                          "已取消移轉。" if self.stage == "cancelled" else "來源流程已結束。")
             self.cancel.configure(text="關閉")
             if self.stage == "done":

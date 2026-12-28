@@ -212,10 +212,47 @@ class ChatWindowMixin:
         self._chat_selection_epoch += 1
         self._close_device_info()
         self.chat.text.clear()
+        self.chat.text_peers.clear()
         self.message_input.delete("1.0", "end")
         for tree in (self.history_tree, self.outbox_tree, self.receive_tree):
             tree.selection_remove(tree.selection())
         self.details.set("已清除選取內容；請選擇對方裝置或歷史紀錄。")
+        self._decorate_history()
+        self._chat_controls()
+
+    def _prevent_peer_chat(self, user, device):
+        """Clear the affected view without cancelling another peer's worker."""
+        peer = user, device
+        target = self._chat_target()
+        selected_peer = target is not None and (target[0].id, target[1].device_id) == peer
+        self.chat.forget_peer(*peer)
+        affected = {identifier for identifier, item in self.chat.outbox.items()
+                    if (item.peer_id, item.recipient_device_id) == peer}
+        affected.update(identifier for identifier, item in self._pending_sends.items() if item[:2] == peer)
+        selected_outbox = self.outbox_tree.selection()
+        selected_history = self.history_tree.selection()
+        row = self.history_rows.get(selected_history[0]) if selected_history else None
+        selected_content = (selected_outbox and selected_outbox[0] in affected
+                            or row is not None and (row.session_id in self.chat.denied_sessions
+                                or (self.selected_peer, row.peer_device_id) == peer))
+        for identifier in affected:
+            self.chat.text.pop("local:" + identifier, None)
+            self.chat.text_peers.pop("local:" + identifier, None)
+            server_id = self._confirmed.get(identifier)
+            if server_id:
+                self.chat.text.pop(server_id, None)
+                self.chat.text_peers.pop(server_id, None)
+            self._pending_sends.pop(identifier, None)
+        for identifier, item in self.history_rows.items():
+            if item.session_id in self.chat.denied_sessions or (self.selected_peer, item.peer_device_id) == peer:
+                self.chat.text.pop(identifier, None)
+                self.chat.text_peers.pop(identifier, None)
+        self._peer_trust_states[device] = "revoked"
+        if selected_peer or selected_content:
+            self._chat_selection_epoch += 1
+            self._close_device_info()
+            self.message_input.delete("1.0", "end")
+            self.details.set("已清除指定裝置的本次明文；該裝置已禁止通訊及重送。")
         self._decorate_history()
         self._chat_controls()
 
@@ -352,7 +389,7 @@ class ChatWindowMixin:
             self._send_overrides.pop(old, None)
             self._confirmed.pop(old, None)
         self._pending_sends[local_id] = (user.id, device.device_id, session.session_id)
-        self.chat.remember("local:" + local_id, text)
+        self.chat.remember("local:" + local_id, text, peer=(user.id, device.device_id))
         self.message_input.delete("1.0", "end")
         self._chat_busy.add("send")
         self.status.set("正在準備並保存加密訊息…")
@@ -432,6 +469,10 @@ class ChatWindowMixin:
                 self.history_tree.item(message_id, values=(row.created_at, row.direction, preview, label))
 
     def _chat_event(self, event):
+        if isinstance(event, PlaintextReceived) and (event.header.sender_id, event.header.sender_device_id) in self.chat.denied_peers:
+            return
+        if isinstance(event, HandshakeProgress) and (event.session.peer_user_id, event.session.peer_device_id) in self.chat.denied_peers:
+            return
         self.chat.apply(event)
         if isinstance(event, DiagnosticSummary):
             text = "、".join(f"{DIAGNOSTIC_LABELS[kind]} {count} 件" for kind, count in event.counts)
@@ -461,7 +502,8 @@ class ChatWindowMixin:
                     self._confirmed.pop(next(iter(self._confirmed)))
                 text = self.chat.text.get("local:" + event.local_id)
                 if text is not None:
-                    self.chat.remember(event.server_message_id, text)
+                    self.chat.remember(event.server_message_id, text,
+                        peer=self.chat.text_peers.get("local:" + event.local_id))
                 self.status.set(OUTBOX_LABELS["stored"])
             elif event.status not in (EchoStatus.IGNORED, EchoStatus.INCOMING, EchoStatus.NOT_MESSAGE):
                 self.status.set("送件回聲未能確認，請查看本機送件狀態。")
@@ -499,7 +541,8 @@ class ChatWindowMixin:
                     or isinstance(event, ReceiveOutcome) and event.message_id is not None
                     or isinstance(event, EchoOutcome) and event.local_id is not None):
                 refresh = True
-        self.chat.sessions = {session.session_id: session for session in update.sessions[-128:]}
+        self.chat.sessions = {session.session_id: session for session in update.sessions[-128:]
+                              if (session.peer_user_id, session.peer_device_id) not in self.chat.denied_peers}
         self._disabled_sessions.intersection_update(self.chat.sessions)
         self.chat.outbox = {item.local_id: item for item in update.outbox}
         self._render_outbox()
@@ -622,10 +665,14 @@ class ChatWindowMixin:
                 self.refresh_history()
         elif reply.channel == "chat_content":
             content = action.value
+            row = self.history_rows.get(content.message_id)
+            peer = (self.selected_peer, row.peer_device_id) if row is not None else None
+            if row is not None and (row.session_id in self.chat.denied_sessions or peer in self.chat.denied_peers):
+                return True
             selected = self.history_tree.selection()
             if selected and selected[0] == content.message_id and self.message_tabs.select() == str(self.messages_tab):
                 if content.status == ContentStatus.AVAILABLE and content.plaintext is not None:
-                    self.chat.remember(content.message_id, content.plaintext.decode("utf-8", errors="replace"))
+                    self.chat.remember(content.message_id, content.plaintext.decode("utf-8", errors="replace"), peer=peer)
                     self.details.set("已驗證的本次記憶體內容\n" + self.chat.text[content.message_id])
                 elif (content.status in (ContentStatus.ARCHIVED_RECEIVED, ContentStatus.ARCHIVED_SENT)
                       and content.plaintext is not None and content.expires_at > time.time()

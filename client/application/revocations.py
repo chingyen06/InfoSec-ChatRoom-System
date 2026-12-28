@@ -9,7 +9,7 @@ from client.application.auth import AuthenticatedResult, AuthenticationRequired,
 from client.application.context import ApplicationContractError
 from client.application.directory import parse_own_device
 from client.application.identity import DeviceIdentity
-from client.device.trust import TrustState
+from client.device.trust import TrustError, TrustState
 from client.storage.device_keys import DeviceKeyRepository
 from client.storage.revocations import RevocationRepository, peer_key
 
@@ -226,35 +226,59 @@ class RevocationService:
     async def _revoke_peer(self, context, username, decision):
         async with self._trust.decision_lock:
             self._guard(context)
-            current = await decision.store.lookup(decision.user_id, decision.device_id)
+            try:
+                current = await self._runtime.trust_operation(context,
+                    lambda store, _: store.lookup(decision.user_id, decision.device_id))
+            except TrustError:
+                await self._stop_unavailable_trust(context)
+                raise
             self._guard(context)
             if current != decision.record:
                 raise StaleOperationError()
             self.policy.block_peer(context, decision.user_id, decision.device_id)
-            self._lifecycle.prevent_traffic()
-            self._runtime.retire(keep_context=True)
+            self._lifecycle.prevent_peer(decision.user_id, decision.device_id, origin=context)
             repository = RevocationRepository(self._database, context.scope)
-            await self.policy.stop(context, "peer", decision.user_id, decision.device_id, guard=lambda: self._guard(context))
+            recorded = False
             try:
-                await self.policy._storage.run(lambda: repository.peer(username, context.device_id,
-                    decision.user_id, decision.device_id, guard=lambda: self._guard(context)))
-            except Exception:
-                await self._lifecycle.drain_retired()
-                await self._runtime.drain(retry_failed=True)
+                await self.policy.stop(context, "peer", decision.user_id, decision.device_id, guard=lambda: self._guard(context))
+                try:
+                    await self.policy._storage.run(lambda: repository.peer(username, context.device_id,
+                        decision.user_id, decision.device_id, guard=lambda: self._guard(context)))
+                    recorded = True
+                except Exception:
+                    pass  # The independent stop is durable; SDK completion remains pending.
+            finally:
+                await self._lifecycle.invalidate_peer(decision.user_id, decision.device_id, origin=context)
+                try:
+                    await self._runtime.trust_operation(context,
+                        lambda store, _: store.suspend_peer(decision.user_id, decision.device_id))
+                except TrustError:
+                    await self._stop_unavailable_trust(context)
+                    raise
+            if not recorded:
                 return self._result(context, RevocationView("peer", decision.user_id, decision.device_id, accepted=True, can_revoke=True))
             try:
-                await self._lifecycle.invalidate_peer(decision.user_id, decision.device_id, stop_runtime=True)
-                await decision.store.deny(decision.user_id, decision.device_id, TrustState.REVOKED)
+                await self._runtime.trust_operation(context,
+                    lambda store, _: store.deny(decision.user_id, decision.device_id, TrustState.REVOKED))
                 await self.policy._storage.run(lambda: repository.peer(username, context.device_id,
                     decision.user_id, decision.device_id, complete=True))
+            except TrustError:
+                # TrustStore invalidates all provider leases on any access failure.
+                # Its public error does not distinguish corruption from unavailable storage.
+                await self._stop_unavailable_trust(context)
             except Exception:
                 pass
-            finally:
-                await self._lifecycle.drain_retired()
-                await self._runtime.drain(retry_failed=True)
             data = await self.policy.refresh(context.scope)
             return self._result(context, RevocationView("peer", decision.user_id, decision.device_id, accepted=True,
                 trust=data["peers"][context.device_id][peer_key(decision.user_id, decision.device_id)], can_revoke=True))
+
+    async def _stop_unavailable_trust(self, context):
+        if not self._same_login(context):
+            return
+        self._lifecycle.prevent_traffic()
+        self._runtime.retire(keep_context=True)
+        await self._lifecycle.drain_retired()
+        await self._runtime.drain(retry_failed=True)
 
     async def key_changed(self, context, candidate):
         self.policy.block_peer(context, candidate.user_id, candidate.device_id, replay_only=True)

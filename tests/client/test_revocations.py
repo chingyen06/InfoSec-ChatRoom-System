@@ -44,6 +44,38 @@ class RevocationRest(TrustRest):
 
 
 class RevocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_peer_revocation_preserves_shared_provider_and_does_not_stop_runtime(self):
+        await self.peer_ready()
+        preview = (await self.app.peer_revocation_view(self.rest.peer.user_id, self.rest.peer.device_id, origin=self.context)).value
+        bundle = self.app._device_integrations._bundle
+        with patch.object(self.app._device_integrations, "retire", wraps=self.app._device_integrations.retire) as retire, \
+             patch.object(self.app._messaging, "prevent_traffic", wraps=self.app._messaging.prevent_traffic) as stop:
+            result = (await self.app.revoke_peer_trust(preview.ticket, confirmed=True, origin=self.context)).value
+        self.assertTrue(result.accepted and result.trust)
+        retire.assert_not_called()
+        stop.assert_not_called()
+        self.assertIs(self.app._device_integrations._bundle, bundle)
+
+    async def test_peer_database_failure_retains_independent_stop_and_shared_provider(self):
+        await self.peer_ready()
+        preview = (await self.app.peer_revocation_view(self.rest.peer.user_id, self.rest.peer.device_id, origin=self.context)).value
+        bundle = self.app._device_integrations._bundle
+        await self.app._device_integrations.confirm_key(self.context.scope, replace(self.rest.peer, username="bob"))
+        peer_id = self.rest.peer.user_id, self.rest.peer.device_id
+        self.assertIn(peer_id, bundle.trust._leases)
+        with patch.object(RevocationRepository, "peer", side_effect=MessageStorageError("fixture")):
+            result = (await self.app.revoke_peer_trust(preview.ticket, confirmed=True, origin=self.context)).value
+        self.assertTrue(result.accepted)
+        self.assertFalse(result.trust)
+        self.assertIs(self.app._device_integrations._bundle, bundle)
+        self.assertNotIn(peer_id, bundle.trust._leases)
+        self.assertFalse(self.app._revocation_policy.allowed(self.context, self.rest.peer.user_id, self.rest.peer.device_id))
+        self.assertTrue(self.app._revocation_policy.allowed(self.context, self.rest.second.user_id, self.rest.second.device_id))
+        await self.reopen()
+        await self.app.unlock_device_keys(SECRET)
+        self.context = (await self.app.initialize_device()).context
+        self.assertFalse(self.app._revocation_policy.allowed(self.context, self.rest.peer.user_id, self.rest.peer.device_id))
+
     async def asyncSetUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="m234-revocation-")
         self.addCleanup(self.temporary.cleanup)

@@ -181,7 +181,7 @@ async def exercise(root):
             decision = (await a[0].peer_revocation_view(b[2], b[3].device_id, origin=a[3])).value
             result = await a[0].revoke_peer_trust(decision.ticket, confirmed=True, origin=a[3])
             assert result.value.accepted
-            assert retired._closed and not retired._renewals and not retired._keys._entries
+            assert not retired._closed and not retired._renewals and not retired._keys._entries
             try:
                 await a[0].chat_send(local_id=str(uuid4()), session_id=next_sid, peer_user_id=b[2],
                                       peer_device_id=b[3].device_id, text="must remain blocked")
