@@ -13,6 +13,7 @@ class DiagnosticKind(StrEnum):
     PEER_UNAVAILABLE = "peer_unavailable"
     REMOTE_ERROR = "remote_error"
     REMOTE_ACK = "remote_ack"
+    RESOURCE_LIMIT = "resource_limit"
 
 
 MAX_DIAGNOSTIC_COUNT = 65535

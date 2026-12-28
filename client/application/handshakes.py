@@ -256,7 +256,7 @@ class HandshakeService:
         peer, task = (pinned.user_id, pinned.device_id), asyncio.current_task()
         delay, reason = self._keys.refresh_interval, HandshakeFailure.TRUST_UNCONFIRMED
         while self._renewals.get(peer) is task:
-            await asyncio.sleep(delay)
+            await asyncio.sleep(min(delay, self._keys.remaining(*peer)))
             try:
                 self._check()
                 if self._keys.resolve_key(self.context.scope, *peer) is None:
@@ -271,6 +271,8 @@ class HandshakeService:
                     reason = HandshakeFailure.TRUST_CHANGED
                     break
                 delay = self._keys.retry_interval
+                if isinstance(error, HttpResponseError) and error.status_code == 429 and error.retry_after is not None:
+                    delay = max(delay, error.retry_after)
         async with self._order:
             if self._renewals.get(peer) is task and not self._closed and self._guard(self.context):
                 await self._invalidate_peer(*peer, reason)
@@ -333,9 +335,11 @@ class HandshakeService:
             peer = await self._prepare_peer(username, device_id)
             try:
                 progress = await self._bridge.start_handshake(peer_user_id=peer.user_id, peer_device_id=peer.device_id)
-            except MessagingBridgeError:
-                self._issue(HandshakeFailure.PROTOCOL_FAILED)
-                raise HandshakeError(HandshakeFailure.PROTOCOL_FAILED) from None
+            except MessagingBridgeError as error:
+                reason = (HandshakeFailure.RESOURCE_LIMIT if error.reason == "resource_limit"
+                          else HandshakeFailure.PROTOCOL_FAILED)
+                self._issue(reason)
+                raise HandshakeError(reason) from None
             return await self._handle(progress)
 
     async def _expire(self, sid):
@@ -435,7 +439,8 @@ class HandshakeService:
                     except MessagingBridgeError as error:
                         if error.kind != "protocol":
                             raise
-                        self._issue(HandshakeFailure.PROTOCOL_FAILED)
+                        self._issue(HandshakeFailure.RESOURCE_LIMIT if error.reason == "resource_limit"
+                                    else HandshakeFailure.PROTOCOL_FAILED)
                     except HandshakeError as error:
                         if error.reason != HandshakeFailure.SEND_FAILED:
                             self._issue(error.reason)

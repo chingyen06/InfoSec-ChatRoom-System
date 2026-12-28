@@ -50,6 +50,9 @@ def error_notice(error: Exception) -> Notice:
     if isinstance(error, AuthenticationRequired):
         return Notice("登入已失效，請重新登入。", True)
     if isinstance(error, HttpResponseError):
+        if error.status_code == 429:
+            wait = f"請至少等待 {error.retry_after} 秒後手動重試" if error.retry_after is not None else "請稍後手動重試"
+            return Notice("伺服器限制請求頻率；" + wait + "。不會自動重新送出帳密或訊息。")
         return Notice({
             401: "帳號或密碼錯誤，請重新輸入。", 403: "目前帳號沒有此操作的權限。",
             404: "找不到指定資料。", 409: "此帳號已存在。", 422: "請檢查帳號、密碼與欄位格式。",

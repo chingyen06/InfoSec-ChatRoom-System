@@ -59,6 +59,8 @@ def _diagnostic(event):
     if isinstance(event, OperationFailed) and event.code == FailureCode.PROTOCOL_FAILED:
         return DiagnosticKind.PROTOCOL, True, True
     if isinstance(event, HandshakeIssue):
+        if event.reason == HandshakeFailure.RESOURCE_LIMIT:
+            return DiagnosticKind.RESOURCE_LIMIT, False, True
         if event.reason == HandshakeFailure.PROTOCOL_FAILED:
             return DiagnosticKind.PROTOCOL, True, event.session_id is None
         if event.reason == HandshakeFailure.PEER_UNAVAILABLE:

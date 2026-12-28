@@ -431,6 +431,7 @@ class ChatWindowMixin:
             return OUTBOX_LABELS["stored"]
         special = self._send_overrides.get(local_id)
         labels = {SendStatus.LOCAL_SAVE_FAILED: "本機保存失敗（原加密結果仍在記憶體）",
+                  SendStatus.RESOURCE_LIMIT: "安全資源已達上限／未送出（保留既有會話）",
                   SendStatus.STATE_SAVE_FAILED: "本機送件狀態保存失敗", SendStatus.PREPARATION_FAILED: "加密準備失敗／未送出",
                   SendStatus.NOT_READY: "會話未就緒／未送出", SendStatus.STORAGE_UNAVAILABLE: "本機儲存無法使用／未送出"}
         transient = {SendStatus.AWAITING_CONFIRMATION: "等待伺服器確認", SendStatus.RESULT_UNKNOWN: "結果不明",

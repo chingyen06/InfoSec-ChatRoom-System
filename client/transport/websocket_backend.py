@@ -4,17 +4,19 @@ import logging
 import ssl
 
 from client.config import ConfigurationError, validate_websocket_connection_url
+from client.transport.retry_after import retry_after_seconds, valid_retry_after
 
 
 class WebSocketFailure(Exception):
     """Safe failure metadata; context is a credential-free ContextStamp only."""
 
-    def __init__(self, kind, *, context=None, close_code=None, http_status=None, retryable=False):
+    def __init__(self, kind, *, context=None, close_code=None, http_status=None, retryable=False, retry_after=None):
         self.kind = kind
         self.context = context
         self.close_code = close_code
         self.http_status = http_status
         self.retryable = retryable
+        self.retry_after = valid_retry_after(retry_after) if http_status == 429 else None
         super().__init__({
             "network": "WebSocket connection failed", "timeout": "WebSocket operation timed out",
             "closed": "WebSocket connection is closed", "not_connected": "WebSocket is not connected",
@@ -44,7 +46,8 @@ def translate(error, exceptions):
         return closed_failure(close.code if close else 1006)
     if isinstance(error, exceptions.InvalidStatus):
         status = error.response.status_code
-        return WebSocketFailure("handshake_rejected", http_status=status, retryable=status in (429, 500, 502, 503, 504))
+        return WebSocketFailure("handshake_rejected", http_status=status, retryable=status in (429, 500, 502, 503, 504),
+                                retry_after=retry_after_seconds(getattr(error.response, "headers", None)) if status == 429 else None)
     if isinstance(error, ssl.SSLCertVerificationError):
         return WebSocketFailure("tls")
     if isinstance(error, TimeoutError):

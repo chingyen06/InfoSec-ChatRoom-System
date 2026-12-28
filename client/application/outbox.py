@@ -47,6 +47,7 @@ class SendStatus(StrEnum):
     NOT_READY = "not_ready"
     QUEUE_BLOCKED = "queue_blocked"
     TERMINAL = "terminal"
+    RESOURCE_LIMIT = "resource_limit"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -218,7 +219,10 @@ class OutboxService:
                 raise
             except HandshakeError:
                 return self._result(local_id, SendStatus.NOT_READY)
-            except (MessagingBridgeError, ApplicationContractError):
+            except MessagingBridgeError as error:
+                return self._result(local_id, SendStatus.RESOURCE_LIMIT if error.reason == "resource_limit"
+                                    else SendStatus.PREPARATION_FAILED)
+            except ApplicationContractError:
                 return self._result(local_id, SendStatus.PREPARATION_FAILED)
             ticket = self._archive.prepared(local_id, prepared, plaintext) if self._archive else None
             del plaintext

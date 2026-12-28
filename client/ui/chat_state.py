@@ -26,11 +26,13 @@ LIFECYCLE_LABELS = {
     LifecycleStatus.OVERLOADED: "接收異常或待處理事件過多，連線已停止；請確認後重新連線並協商。",
 }
 DIAGNOSTIC_LABELS = {
+    DiagnosticKind.RESOURCE_LIMIT: "安全資源上限",
     DiagnosticKind.PROTOCOL: "協定拒絕", DiagnosticKind.RECEIVE: "接收異常",
     DiagnosticKind.ECHO: "回聲拒絕", DiagnosticKind.PEER_UNAVAILABLE: "對方不可用提示",
     DiagnosticKind.REMOTE_ERROR: "遠端錯誤提示", DiagnosticKind.REMOTE_ACK: "握手傳輸提示",
 }
 HANDSHAKE_LABELS = {
+    HandshakeFailure.RESOURCE_LIMIT: "安全資源已達上限；保留既有會話。請手動處理閒置會話，必要時停止並重新連線。",
     HandshakeFailure.UNTRUSTED: "裝置信任尚未確認，已停止協商。",
     HandshakeFailure.KEY_MISMATCH: "裝置公鑰不符，已停止協商。",
     HandshakeFailure.PEER_UNAVAILABLE: "對方裝置可能離線；此提示不代表已撤銷。",

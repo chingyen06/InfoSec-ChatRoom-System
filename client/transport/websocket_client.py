@@ -72,7 +72,7 @@ class WebSocketTransport:
 
     def _failure(self, run, failure):
         return WebSocketFailure(failure.kind, context=run.context.stamp, close_code=failure.close_code,
-                                http_status=failure.http_status, retryable=failure.retryable)
+                                http_status=failure.http_status, retryable=failure.retryable, retry_after=failure.retry_after)
 
     def _state(self, run, state):
         if run.state != state:
@@ -212,9 +212,10 @@ class WebSocketTransport:
                     run.failure = failure
                     break
                 if retries >= len(self._delays):
-                    run.failure = WebSocketFailure("retries_exhausted", close_code=failure.close_code, http_status=failure.http_status)
+                    run.failure = WebSocketFailure("retries_exhausted", close_code=failure.close_code,
+                                                   http_status=failure.http_status, retry_after=failure.retry_after)
                     break
-                await asyncio.sleep(self._delays[retries])
+                await asyncio.sleep(max(self._delays[retries], failure.retry_after or 0))
                 retries += 1
         finally:
             run.ended.set()

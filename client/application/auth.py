@@ -13,7 +13,9 @@ results. Operations passed to run() must return data rather than mutate UI state
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -149,6 +151,27 @@ class AuthService:
         self._invalidation_listeners = set()
         self._clock = clock
         self._expires_at = self._refresh_at = self._refreshing = None
+        self._auth_backoff = OrderedDict()
+
+    def _check_auth_backoff(self, server):
+        deadline = self._auth_backoff.get(server, 0)
+        remaining = max(0, math.ceil(deadline - self._clock()))
+        if remaining:
+            raise HttpResponseError(429, None, (), retry_after=remaining)
+        self._auth_backoff.pop(server, None)
+
+    async def _auth_request(self, client, server, path, username, password):
+        self._check_auth_backoff(server)
+        try:
+            return await client.request("POST", path, json_body={"username": username, "password": password})
+        except HttpResponseError as error:
+            if error.status_code == 429 and error.retry_after is not None:
+                deadline = self._clock() + error.retry_after
+                self._auth_backoff[server] = max(deadline, self._auth_backoff.get(server, 0))
+                self._auth_backoff.move_to_end(server)
+                while len(self._auth_backoff) > 16:
+                    self._auth_backoff.popitem(last=False)
+            raise
 
     def subscribe_invalidation(self, listener):
         """A synchronous local lifecycle hook; must only retire/schedule work."""
@@ -242,10 +265,12 @@ class AuthService:
     async def register(self, username: str, password: str) -> UserProfile:
         """Register only; success does not log in or replace an existing login."""
         _credentials(username, password)
+        server = self._settings.rest_url
+        self._check_auth_backoff(server)
         generation, client = self._generation, self._client
 
         async def operation():
-            payload = await client.request("POST", "/register", json_body={"username": username, "password": password})
+            payload = await self._auth_request(client, server, "/register", username, password)
             self._check_generation(generation)
             return _user(payload, username)
 
@@ -254,11 +279,12 @@ class AuthService:
     async def login(self, username: str, password: str) -> AuthSession:
         """A new attempt immediately invalidates every previous login and job."""
         _credentials(username, password)
+        self._check_auth_backoff(self._settings.rest_url)
         self._invalidate(AuthState.SIGNING_IN)
         generation, client, server = self._generation, self._client, self._settings.rest_url
 
         async def operation():
-            payload = await client.request("POST", "/login", json_body={"username": username, "password": password})
+            payload = await self._auth_request(client, server, "/login", username, password)
             self._check_generation(generation)
             token = _token(payload)
             profile = await client.request("GET", "/users/" + quote(username, safe=""), token=token)
@@ -303,6 +329,12 @@ class AuthService:
         try:
             payload = await client.request("POST", "/login/refresh", token=context.access_token)
             token = _token(payload)
+        except HttpResponseError as error:
+            session = self._session
+            if (error.status_code == 429 and error.retry_after is not None and session is not None
+                    and session.context.login_id == context.login_id):
+                self._refresh_at = max(self._refresh_at or 0, self._clock() + error.retry_after)
+            return
         except (HttpClientError, AuthProtocolError):
             # Ordinary requests report an ended login; this one only tries again.
             return

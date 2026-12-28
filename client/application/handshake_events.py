@@ -22,6 +22,7 @@ class HandshakeFailure(StrEnum):
     EVENTS_FAILED = "events_failed"
     NOT_READY = "not_ready"
     CLOSED = "closed"
+    RESOURCE_LIMIT = "resource_limit"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

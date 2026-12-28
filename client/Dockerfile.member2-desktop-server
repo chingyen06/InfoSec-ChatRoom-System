@@ -12,5 +12,7 @@ RUN python -m pip install --no-cache-dir -r /opt/requirements/server.txt -c /opt
 COPY client/ /app/client/
 COPY server/app/ /app/server/app/
 RUN install -d -o 10001 -g 70 -m 0750 /run/desktop-config
+RUN install -d -o 10001 -g 70 -m 0700 /run/desktop-tls-private \
+    && install -d -o 10001 -g 70 -m 0755 /run/desktop-tls-public
 USER 10001:70
 ENTRYPOINT ["python", "-m", "client.container.desktop_server"]

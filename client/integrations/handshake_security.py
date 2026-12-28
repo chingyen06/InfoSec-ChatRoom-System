@@ -79,6 +79,11 @@ class TrustedKeyCache:
         with self._lock:
             self._entries.pop((peer_user_id, peer_device_id), None)
 
+    def remaining(self, peer_user_id, peer_device_id):
+        with self._lock:
+            entry = self._entries.get((peer_user_id, peer_device_id))
+            return max(0, entry[1] - self._clock()) if entry is not None else 0
+
     def clear(self):
         with self._lock:
             self._entries.clear()

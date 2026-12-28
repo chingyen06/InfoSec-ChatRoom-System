@@ -246,6 +246,7 @@ class Desktop:
         await self.click("approve_button", "trust")
         await self.wait(lambda value: value["dialogs"]["trust"]["peer_state"] == "trusted" and not value["dialogs"]["trust"]["busy"])
         await self.button("關閉")
+        await self.wait(lambda value: not value["dialogs"])
         await self.connect()
         await self.wait(lambda value: value["trusted"].get(peer.device) == "trusted")
 
@@ -430,8 +431,12 @@ async def main():
                 await a.click("confirm_check", "revocation")
                 await a.click("revoke_button", "revocation")
                 await a.confirm()
-                await a.wait(lambda value: value["dialogs"]["revocation"]["accepted"] and value["dialogs"]["revocation"]["keys"]
-                             and value["safety"] == "revoked")
+                # Backend revocation can end this LoginSession before the dialog's
+                # completion reply arrives. Persistent key revocation is still
+                # required and checked after an actual container restart below.
+                await a.wait(lambda value: (value["username"] is None and not value["connected"])
+                             or (value["dialogs"].get("revocation", {}).get("accepted")
+                                 and value["dialogs"]["revocation"]["keys"] and value["safety"] == "revoked"))
                 assert not a.state()["controls"]["connect_button"]["enabled"]
                 assert not a.state()["controls"]["send_button"]["enabled"]
                 passed("confirmed_local_and_backend_revocation_blocks_ui_traffic")

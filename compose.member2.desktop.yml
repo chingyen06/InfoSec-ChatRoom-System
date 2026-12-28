@@ -27,10 +27,12 @@ x-client: &client
     start_period: 10s
 
 x-client-env: &client-env
-  CHAT_CLIENT_REST_URL: http://server:8000
-  CHAT_CLIENT_WS_URL: ws://server:8000/ws
+  CHAT_CLIENT_REST_URL: https://server:8000
+  CHAT_CLIENT_WS_URL: wss://server:8000/ws
   CHAT_CLIENT_DATA_DIR: /data/client
   CHAT_CLIENT_SERVER_ID: ${M2_DESKTOP_SERVER_ID:-infosec-member2-desktop}
+  CHAT_CLIENT_DESKTOP_TLS: "1"
+  SSL_CERT_FILE: /run/desktop-tls-public/server.crt
 
 services:
   config-init:
@@ -38,6 +40,8 @@ services:
     entrypoint: [python, -m, client.container.desktop_config]
     volumes:
       - desktop-config:/run/desktop-config
+      - desktop-tls-private:/run/desktop-tls-private
+      - desktop-tls-public:/run/desktop-tls-public
   db:
     image: postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
     environment:
@@ -62,13 +66,16 @@ services:
       POSTGRES_USER: member2_desktop
       POSTGRES_DB: member2_desktop
       SERVER_ID: ${M2_DESKTOP_SERVER_ID:-infosec-member2-desktop}
+      SSL_CERT_FILE: /run/desktop-tls-private/server.crt
     volumes:
       - desktop-config:/run/desktop-config:ro
+      - desktop-tls-private:/run/desktop-tls-private:ro
+      - desktop-tls-public:/run/desktop-tls-public:ro
     depends_on:
       db:
         condition: service_healthy
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/db',timeout=3).close()"]
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('https://localhost:8000/health/db',timeout=3).close()"]
       interval: 3s
       timeout: 4s
       retries: 30
@@ -81,6 +88,7 @@ services:
       - "127.0.0.1:${M2_ALICE_PORT:-6082}:6080"
     volumes:
       - alice-data:/data/client
+      - desktop-tls-public:/run/desktop-tls-public:ro
   bob:
     <<: *client
     environment:
@@ -90,10 +98,13 @@ services:
       - "127.0.0.1:${M2_BOB_PORT:-6083}:6080"
     volumes:
       - bob-data:/data/client
+      - desktop-tls-public:/run/desktop-tls-public:ro
 
 volumes:
   desktop-config:
   desktop-pgdata:
+  desktop-tls-private:
+  desktop-tls-public:
   alice-data:
   bob-data:
 networks:
