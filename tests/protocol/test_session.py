@@ -986,6 +986,29 @@ def test_duplicate_session_rejected(
         registry.register(session)
 
 
+def test_registry_capacity_preserves_live_sessions_and_used_ids(registry, identity, monkeypatch):
+    monkeypatch.setattr(SessionRegistry, "MAX_SESSIONS", 1)
+    monkeypatch.setattr(SessionRegistry, "MAX_USED_IDS", 2)
+    first = SecureSession(identity)
+    registry.register(first)
+
+    def fresh():
+        return SecureSession(replace(identity, session_id=str(uuid.uuid4())))
+
+    second = fresh()
+    with pytest.raises(SessionLimitError):
+        registry.register(second)
+    assert registry.get(first.session_id) is first
+    first.close()
+    registry.register(second)
+    second.close()
+    registry.cleanup_inactive()
+    with pytest.raises(DuplicateSessionError):
+        registry.register(SecureSession(identity))
+    with pytest.raises(SessionLimitError):
+        registry.register(fresh())
+
+
 def test_unknown_session_rejected(registry):
 
     with pytest.raises(SessionNotFoundError):

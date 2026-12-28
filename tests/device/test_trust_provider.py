@@ -172,6 +172,34 @@ def test_login_cache_and_fresh_adapter(devices, vault_root):
         a.send(b, sid=sid)
 
 
+def test_unrelated_expiry_during_decryption_keeps_authenticated_message(devices, vault_root, monkeypatch):
+    a, b = devices
+    c = LocalDevice(vault_root)
+    try:
+        for other in (b, c):
+            a.approve(other)
+            other.approve(a)
+        sid = connect(a, b)
+        other_sid = connect(a, c)
+        message = b.send(a, sid=sid)
+        decrypt = messaging_adapter.decrypt_secure_message
+
+        def expire_other(*args):
+            result = decrypt(*args)
+            a.cache.remove(c.user, c.device)
+            return result
+
+        monkeypatch.setattr(messaging_adapter, "decrypt_secure_message", expire_other)
+        assert a.api.receive_frame(message).plaintext == b"private-text"
+        with pytest.raises(ProtocolError):
+            a.api.receive_frame(message)
+        with pytest.raises(ProtocolError):
+            a.send(c, sid=other_sid)
+        assert b.api.receive_frame(a.send(b, sid=sid)).plaintext == b"private-text"
+    finally:
+        c.api.close()
+
+
 def test_trust_expires_during_decryption(devices, monkeypatch):
     a, b = devices
     a.approve(b)
