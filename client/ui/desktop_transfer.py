@@ -5,7 +5,7 @@ from tkinter import messagebox, ttk
 from uuid import uuid4
 
 from client.application.desktop_transfer import TransferReply
-from client.ui.transfer_review import confirm_transfer
+from client.ui.transfer_review import confirm_transfer, omitted_text
 
 
 class TransferWindow:
@@ -100,19 +100,16 @@ class TransferWindow:
             self.options("將下方授權碼交給指定的新裝置，收到請求碼後貼在此處。", ("來源裝置建立挑戰", "offer"))
         elif self.stage in ("challenge", "proof"):
             hint = ("傳送下方請求碼，收到挑戰碼後貼在此處。" if self.stage == "challenge" else
-                    "傳送下方挑戰碼，收到持有證明碼後貼在此處。")
+                    "傳送下方挑戰碼，收到持有證明碼後貼在此處。" + omitted_text(result.omitted))
             self.options(hint, ("核對指紋", "review"))
         elif self.stage == "receive":
             self.options("傳送下方持有證明碼。等待來源確認上傳後再下載。", ("下載及預覽", "receive"))
         elif self.stage == "sent":
             self.options("已上傳。請等待新裝置完成還原。現在取消會撤回尚未使用的授權。", ("完成並關閉", "finish"))
         elif self.stage == "restore":
-            self.options(f"可新增 {result.count} 筆密文信封，尚未匯入；這不是可讀訊息數。\n"
-                         "歷史副本仍需可用金鑰且未超過原始 30 天保存期限；可讀／過期筆數未確認。",
-                         ("確認匯入", "restore"))
+            self.options(f"可新增 {result.count} 筆訊息。尚未匯入。" + omitted_text(result.omitted), ("確認匯入", "restore"))
         else:
-            self.options(f"已匯入 {result.count} 筆密文信封；這不是可讀訊息數。\n"
-                         "過期副本無法還原明文，保存期限不會延長；可讀／過期筆數未確認。" if self.stage == "done" else
+            self.options(f"已匯入 {result.count} 筆訊息。" + omitted_text(result.omitted) if self.stage == "done" else
                          "已取消移轉。" if self.stage == "cancelled" else "來源流程已結束。")
             self.cancel.configure(text="關閉")
             if self.stage == "done":

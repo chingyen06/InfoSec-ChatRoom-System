@@ -26,6 +26,17 @@ class ArchiveError(DeviceError):
     """Fixed errors only. Do not echo input or credential values."""
 
 
+class ArchiveOmitted(ArchiveError):
+    """This one copy may no longer be used. Bulk work keeps its envelope and continues.
+
+    Never raise this for a failed authentication, a conflict or a locked archive.
+    """
+
+
+class ArchiveKeyGone(ArchiveOmitted):
+    """The key was rotated out, revoked or never belonged to this archive."""
+
+
 def _encode(active, keys):
     return canonical_json_bytes({"active": active, "roots": [
         {"id": ref, "key": key.hex(), "until": until} for ref, (key, until) in sorted(keys.items())
@@ -75,8 +86,10 @@ class ArchiveGrant:
     def _derive_record(self, ref, salt, aad, *, writing):
         self.check()
         key, until = self._keys.get(ref, (None, 0))
-        if (key is None or until and int(time()) >= until or writing and (not self.capture or ref != self.active)
-                or len(salt) != 32):
+        if not writing and (key is None or until and int(time()) >= until):
+            self.check()  # Locking clears the keys, and a locked archive must stop the whole operation.
+            raise ArchiveKeyGone("Archive key unavailable")
+        if key is None or writing and (not self.capture or ref != self.active) or len(salt) != 32:
             raise ArchiveError("Archive key unavailable")
         # A fresh 256-bit salt per seal gives each derived AES key one encryption.
         return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=aad).derive(key)

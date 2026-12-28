@@ -60,6 +60,8 @@ class BackupOutcome:
     total: int = 0
     inserted: int = 0
     skipped: int = 0
+    copies_omitted: int = 0
+    unverified_omitted: int = 0
     bytes_written: int = 0
     preview_id: str | None = None
     conflicts: tuple[BackupConflictView, ...] = ()
@@ -90,6 +92,21 @@ def _failure(error, backup_ref=None):
         if isinstance(error, category):
             return BackupOutcome(status, backup_ref)
     return BackupOutcome(BackupStatus.FAILED, backup_ref)
+
+
+def _create_backup(repository, storage, provider, account, ref):
+    """Strangers can fill the receive journal, so unverified messages give way before a backup fails."""
+    count, size = repository.snapshot_size(account.account_id)
+    limits = BackupConfig()
+    fits = count <= limits.max_messages and size <= limits.max_backup_bytes
+    for selection in ("all", "restored", "verified") if fits else ("restored", "verified"):
+        try:
+            result = BackupManager(replace(repository, selection=selection), storage,
+                                   key_provider=provider).create_backup(account, ref)
+            return result, max(0, count - result.message_count)
+        except BackupLimitError:
+            if selection == "verified":
+                raise
 
 
 class _GuardedKeys:
@@ -321,9 +338,10 @@ class BackupService:
                         if action == "create":
                             if storage.exists(ref):
                                 return BackupOutcome(BackupStatus.ALREADY_EXISTS, ref), None
-                            result = BackupManager(repository, storage, key_provider=provider).create_backup(account, ref)
+                            result, unverified = _create_backup(repository, storage, provider, account, ref)
                             return BackupOutcome(BackupStatus.BACKED_UP, ref, total=result.message_count,
-                                                 bytes_written=result.bytes_written), None
+                                                 bytes_written=result.bytes_written, unverified_omitted=unverified,
+                                                 copies_omitted=len(repository.omitted)), None
                         data = storage.read_bytes(ref, max_bytes=BackupConfig().max_backup_bytes)
                         digest = hashlib.sha256(data).digest()
                         if action == "restore" and digest != preview[3]:
@@ -331,7 +349,8 @@ class BackupService:
                         manager = RecoveryManager(repository, _BackupInput(ref, data, guard), key_provider=provider)
                         _, result = RecoveryRequestManager().execute_same_device_restore(account, manager, ref, dry_run=action == "preview")
                         return BackupOutcome(BackupStatus.PREVIEW_READY if action == "preview" else BackupStatus.RESTORED,
-                            ref, total=result.total_in_backup, inserted=result.inserted, skipped=result.skipped), digest
+                            ref, total=result.total_in_backup, inserted=result.inserted, skipped=result.skipped,
+                            copies_omitted=len(repository.omitted)), digest
                     try:
                         outcome, digest = await self._storage.run(work)
                     except (asyncio.CancelledError, StaleOperationError):

@@ -10,11 +10,11 @@ from client.device import archive, _backup_container
 from client.device._container import MissingKeys
 from client.device._files import _read, _transaction
 from client.device._recovery_wire import _load, digest, require
-from client.device.archive_keys import ArchiveGrant
+from client.device.archive_keys import ArchiveGrant, ArchiveOmitted
 from client.device.backup_provider import snapshot_scope
 from client.device.recovery_authorization import SourceApproval
 from client.protocol.canonical import canonical_json_bytes
-from client.recovery.archive import attach_archive, split_archive
+from client.recovery.archive import ARCHIVE_EXTENSION, attach_archive, split_archive
 from client.recovery.backup import BackupManager
 from client.recovery.models import BackupEnvelope
 
@@ -104,23 +104,38 @@ def reseal(source, target, message, blob):
 
 
 class _Copy:
-    def __init__(self, endpoint, account, repo, messages, history):
+    """Leave out unusable copies here, before key IDs, digest and terms are bound. Keep every envelope."""
+
+    def __init__(self, endpoint, account, repo, messages):
+        history = any(ARCHIVE_EXTENSION in record.extensions for record in messages)
+        require(not history or repo.archive is not None and repo.archive.grant.context == endpoint.context)
         self.account, self.check_current = account, endpoint.check
         self.scope = snapshot_scope(endpoint.context.scope, account.device_id)
         self.identifier = secrets.token_hex(16)
         self.material = secrets.token_bytes(64 if history else 32)
         self.messages = []
-        self.ids = ()
+        self.omitted = sealed_count = 0
         if history:
-            self.ids = (secrets.token_hex(16),)
-            temporary = History(endpoint.context, self.ids[0], self.material[32:], endpoint.check, capture=True)
+            identifier = secrets.token_hex(16)
+            temporary = History(endpoint.context, identifier, self.material[32:], endpoint.check, capture=True)
         for record in messages:
             original, encrypted = split_archive(record)
             if encrypted is not None:
                 message = repo.decode_message(original)
-                sealed = reseal(repo.archive.grant, temporary, message, encrypted)
-                record = attach_archive(original, sealed.decode("ascii"))
+                try:
+                    kind, _, _ = archive.open_record(repo.archive.grant, message, encrypted)
+                    repo.archive.check_peer(message, kind)
+                    sealed = reseal(repo.archive.grant, temporary, message, encrypted)
+                except ArchiveOmitted:
+                    self.omitted += 1
+                    record = original
+                else:
+                    sealed_count += 1
+                    record = attach_archive(original, sealed.decode("ascii"))
             self.messages.append(record)
+        # The target requires these IDs to match the copies that are really present.
+        self.ids = (identifier,) if sealed_count else ()
+        self.material = self.material[:32 * (1 + len(self.ids))]
 
     def snapshot_messages(self, owner):
         require(owner == self.account.account_id)
@@ -140,10 +155,10 @@ class _Copy:
 
 
 class TransferSource(SourceApproval):
-    def _prepare(self, account, ref, messages, raw, header, ids):
-        copy = _Copy(self._endpoint, account, self._repo, messages, bool(ids))
+    def _prepare(self, account, ref, messages, raw, header):
+        copy = _Copy(self._endpoint, account, self._repo, messages)
         BackupManager(copy, copy, key_provider=copy).create_backup(account, ref, key_id=copy.identifier)
-        self._material, self._snapshot = copy.material, copy.raw
+        self._material, self._snapshot, self.omitted = copy.material, copy.raw, copy.omitted
         return copy.raw, BackupEnvelope.from_bytes(copy.raw).header, copy.ids
 
     def current(self, terms, ref):

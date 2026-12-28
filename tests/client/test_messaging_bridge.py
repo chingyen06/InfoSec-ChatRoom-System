@@ -9,13 +9,13 @@ from client.application.auth import StaleOperationError
 from client.application.context import ApplicationContractError, LoginContext
 from client.application.events import ApplicationEvent, FailureCode, FrameReceived, MessageStored, OperationFailed
 from client.application.messaging_events import (
-    EncryptedFramePrepared, HandshakeProgress, PlaintextReceived, RemoteNotice, SenderEchoReceived,
+    EncryptedFramePrepared, HandshakeProgress, MessageReference, PlaintextReceived, RemoteNotice, SenderEchoReceived,
 )
 from client.domain.context import AccountScope
 from client.integrations.messaging import MessagingBridge, MessagingBridgeError
 from client.protocol.envelope import AuthenticatedHeader
 from client.protocol.errors import ReplayRejectedError
-from client.protocol.frame_dispatcher import TransportNotice, UnverifiedMessage
+from client.protocol.frame_dispatcher import ErrorReference, TransportNotice, UnverifiedMessage
 from client.protocol.handshake_orchestrator import HandshakeAction
 from client.protocol.messaging_adapter import AuthenticatedMessage, SenderEcho
 from client.protocol.session import SessionRole, SessionState
@@ -146,6 +146,13 @@ class MessagingBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(event, RemoteNotice)
                 self.assertEqual((event.kind, event.code), (notice.kind, notice.code))
         self.assertEqual([name for name, _, _ in self.adapter.calls], ["receive_frame", "receive_frame"])
+
+    async def test_error_notice_carries_the_message_reference(self):
+        ref = ErrorReference("00000000-0000-4000-8000-000000000009", SESSION, 7)
+        self.adapter.result = TransportNotice("error", code="device_revoked", ref=ref)
+        event = await self.bridge.receive_frame(self.received())
+        self.assertEqual(event.ref, MessageReference(ref.recipient_device_id, SESSION, 7))
+        self.assertIsNone(event.session_id)
 
     async def test_sender_echo_retains_exact_raw_input_without_acknowledging_storage(self):
         header = AuthenticatedHeader(SESSION, ALICE, DEVICE, BOB, PEER_DEVICE, 1)

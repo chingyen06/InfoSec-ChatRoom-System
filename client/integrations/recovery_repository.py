@@ -7,6 +7,8 @@ the backup/source; the embedded server label is a consistency check, not proof.
 
 Use synchronously off the UI thread. Accounts must already be initialized by
 P2. Imports include original envelopes and optional authenticated archive copies.
+A copy that is expired, lost its key or belongs to a revoked peer is left out and
+listed in omitted; its envelope is always kept. Any other archive error fails the batch.
 No keys, replay state, read receipts, Outbox or network work. Existing local verification/decryption state is retained.
 
 Do not wire the current P4 SyncManager yet (C04): its extension reconciliation
@@ -15,7 +17,7 @@ can replace a security-field difference before this repository sees the input.
 
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 import sqlite3
 import uuid
@@ -25,7 +27,7 @@ from client.domain.messages import EnvelopeValidationError, MessageEnvelope
 from client.recovery.errors import AccountScopeError, RepositoryTransactionError, ValidationError
 from client.recovery.archive import attach_archive, split_archive
 from client.recovery.errors import BackupCryptoError, BackupKeyError, MessageConflictError
-from client.device.archive_keys import ArchiveError
+from client.device.archive_keys import ArchiveError, ArchiveOmitted
 from client.storage.archives import ArchiveRepository
 from client.recovery.models import BatchImportResult, MessageConflict, MessageRecord, SyncCheckpoint
 from client.recovery.models import format_timestamp_utc, normalize_uuid
@@ -64,6 +66,8 @@ class RecoveryRepositoryAdapter:
     transaction_guard: Callable[[], None] | None = None
     archive: ArchiveRepository | None = None
     recovery_grant: object | None = None
+    selection: str = "all"
+    omitted: set[str] = field(default_factory=set, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.database, LocalDatabase) or type(self.scope) is not AccountScope:
@@ -72,6 +76,8 @@ class RecoveryRepositoryAdapter:
             raise AccountScopeError("Archive scope mismatch")
         if self.transaction_guard is not None and not callable(self.transaction_guard):
             raise ValidationError("Recovery transaction guard must be callable")
+        if self.selection not in ("all", "restored", "verified"):
+            raise ValidationError("Unknown snapshot selection")
 
     def _owner(self, owner_id):
         owner = _identifier(owner_id)
@@ -163,16 +169,62 @@ class RecoveryRepositoryAdapter:
                 result[identifier] = restore_message(self.scope, identifier, raw)
         return result
 
-    def snapshot_messages(self, owner_id):
+    def snapshot_size(self, owner_id):
+        """Return the row count and a lower bound of the snapshot bytes without loading the rows."""
         self._owner(owner_id)
         with self._transaction() as connection:
+            return tuple(connection.execute(
+                "SELECT COUNT(*),COALESCE(SUM(length(raw_json)),0) FROM envelopes WHERE server_url=? AND account_id=?",
+                (self.scope.server_url, self.scope.account_id)).fetchone())
+
+    def _snapshot_filter(self, connection):
+        """Received messages are stored before any trust check, so narrow by what this device knows.
+
+        "restored" keeps messages sent to others, verified, archived or restored by the user.
+        "verified" drops the restored ones too, since an older backup may itself hold junk.
+        """
+        if self.selection == "all":
+            return "", ()
+        conditions = ["(e.sender_id=? AND e.recipient_id<>?)",
+                      "e.message_id IN (SELECT message_id FROM message_states WHERE server_url=? AND account_id=? "
+                      "AND verification_state='verified')"]
+        scope = self.scope.server_url, self.scope.account_id
+        values = [self.scope.account_id] * 2 + [*scope]
+        for table in ("encrypted_history", "restored_messages")[:2 if self.selection == "restored" else 1]:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                conditions.append(f"e.message_id IN (SELECT message_id FROM {table} WHERE server_url=? AND account_id=?)")
+                values += scope
+        return "AND (" + " OR ".join(conditions) + ") ", tuple(values)
+
+    def _mark_restored(self, connection, identifiers):
+        connection.execute("""CREATE TABLE IF NOT EXISTS restored_messages (
+            server_url TEXT NOT NULL, account_id TEXT NOT NULL, message_id TEXT NOT NULL,
+            PRIMARY KEY (server_url,account_id,message_id),
+            FOREIGN KEY (server_url,account_id,message_id)
+                REFERENCES envelopes(server_url,account_id,message_id) ON DELETE CASCADE)""")
+        connection.executemany("INSERT OR IGNORE INTO restored_messages VALUES (?,?,?)",
+                               [(self.scope.server_url, self.scope.account_id, item) for item in identifiers])
+
+    def _export_copy(self, connection, item):
+        envelope = self.decode_message(item)
+        try:
+            return attach_archive(item, self.archive.export(connection, envelope))
+        except ArchiveOmitted:
+            self.omitted.add(envelope.id)
+            return item
+
+    def snapshot_messages(self, owner_id):
+        self._owner(owner_id)
+        self.omitted.clear()
+        with self._transaction() as connection:
+            condition, values = self._snapshot_filter(connection)
             result = [self.encode_message(restore_message(self.scope, identifier, raw)) for identifier, raw in connection.execute(
-                "SELECT message_id,raw_json FROM envelopes WHERE server_url=? AND account_id=? "
-                "ORDER BY created_at_us,message_id", (self.scope.server_url, self.scope.account_id),
+                "SELECT e.message_id,e.raw_json FROM envelopes e WHERE e.server_url=? AND e.account_id=? "
+                + condition + "ORDER BY e.created_at_us,e.message_id",
+                (self.scope.server_url, self.scope.account_id, *values),
             )]
             if self.archive is not None:
-                result = [attach_archive(item, self.archive.export(connection, self.decode_message(item)))
-                          for item in result]
+                result = [self._export_copy(connection, item) for item in result]
         return sorted(result, key=lambda item: (item.created_at, str(item.id)))
 
     def get_messages_by_ids(self, owner_id, message_ids):
@@ -215,6 +267,7 @@ class RecoveryRepositoryAdapter:
             records = tuple(messages)
         except TypeError:
             raise ValidationError("Recovery messages must be an iterable of MessageRecord values") from None
+        self.omitted.clear()
         unique, conflicts, batch_duplicates = {}, [], 0
         copies = {}
         for record in records:
@@ -254,6 +307,7 @@ class RecoveryRepositoryAdapter:
                 except P2ConflictError as error:
                     raise MessageConflictError(tuple(MessageConflict(uuid.UUID(item.message_id), "local_repository",
                                                      item.differing_fields) for item in error.conflicts)) from None
+                self._mark_restored(connection, unique)
                 if checkpoint is not None:
                     connection.execute(
                         "INSERT INTO sync_checkpoints (server_url,account_id,source_name,cursor,updated_at,is_complete_history) "
@@ -264,7 +318,10 @@ class RecoveryRepositoryAdapter:
                     )
             for identifier, blob in copies.items():
                 if blob is not None:
-                    self.archive.import_record(connection, unique[identifier], blob, dry_run=dry_run)
+                    try:
+                        self.archive.import_record(connection, unique[identifier], blob, dry_run=dry_run)
+                    except ArchiveOmitted:
+                        self.omitted.add(identifier)
         return BatchImportResult(len(unique) - len(existing), batch_duplicates + len(existing), dry_run=dry_run)
 
     def get_sync_checkpoint(self, owner_id, source_name):

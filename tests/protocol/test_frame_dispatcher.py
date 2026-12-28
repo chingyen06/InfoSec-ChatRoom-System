@@ -128,3 +128,40 @@ def test_notices_do_not_authorize(context):
         result = alice.dispatch(json.dumps({"v": 1, **notice}))
         assert isinstance(result, TransportNotice)
         assert context["alice_manager"].get_session_info(sid) == action.session
+
+
+def error_with(ref):
+
+    return json.dumps({
+        "v": 1, "type": "error", "code": "device_revoked", "detail": "revoked", "ref": ref,
+    })
+
+
+def reference(**overrides):
+
+    return {
+        "recipient_device_id": str(uuid.uuid4()),
+        "session_id": str(uuid.uuid4()),
+        "sequence": 2**64 - 1,
+        **overrides,
+    }
+
+
+def test_error_notice_keeps_the_message_reference(context):
+
+    ref = reference()
+    result = dispatcher(context, "alice").dispatch(error_with(ref))
+
+    assert (result.code, result.session_id) == ("device_revoked", None)
+    assert ref == {name: getattr(result.ref, name) for name in ref}
+
+
+@pytest.mark.parametrize("ref", [
+    None, [], "x", {}, reference(extra=1), reference(sequence="1"), reference(sequence=True),
+    reference(sequence=-1), reference(sequence=2**64), reference(session_id="x"),
+    reference(recipient_device_id=None),
+])
+def test_malformed_error_reference_is_rejected(context, ref):
+
+    with pytest.raises(ProtocolError):
+        dispatcher(context, "alice").dispatch(error_with(ref))

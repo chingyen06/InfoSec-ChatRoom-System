@@ -25,9 +25,28 @@ token 有效 60 分鐘（`JWT_EXPIRE_MINUTES`）。使用中的 Client 以 `POST
 
 `JWT_SECRET` 至少 32 字元且不可為範例值，否則 Server 拒絕啟動。
 
+**登入到期**
+
+登入到期且未延長時，REST 回 401，以該登入開啟的 WebSocket 連線以 `4401` 關閉。延長登入後，既有連線沿用新的期限。
+
+## 請求頻率
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `LOGIN_ATTEMPTS_PER_MINUTE` | 10 | 同一來源 IP 對同一帳號每分鐘的登入次數，成功與失敗都計入 |
+| `AUTH_REQUESTS_PER_MINUTE` | 60 | 同一來源 IP 每分鐘的登入與註冊合計次數 |
+| `WS_FRAMES_PER_SECOND` | 20 | 同一裝置所有 WebSocket 連線合計的平均處理速率 |
+| `WS_FRAME_BURST` | 200 | 同一裝置可瞬間連續送出的 frame 數 |
+
+- 登入與註冊超過上限時回 429，並附 `Retry-After` 秒數。經 Docker 發布的 Port，Server 看到的來源可能都是同一個 Docker 閘道，此時所有使用者共用來源上限。
+- WebSocket 超過上限時，Server 延後讀取，不丟棄 frame，也不回錯誤。積壓過多而無法在 20 秒內回應心跳時，連線以 `1011` 關閉；依預設值約為一次送出 600 個 frame。
+- 計數存在單一 Server 行程的記憶體，重啟後歸零。
+
 ## 傳輸安全
 
 未加密的 HTTP／WS 只接受 `Host` 為 `HTTP_ALLOWED_HOSTS` 所列名稱的請求（預設 `localhost,127.0.0.1,::1,server`，`server` 為 Compose 內部名稱）。其他主機以 HTTP 請求時回 403 `HTTPS required`，WebSocket 握手以 403 拒絕。
+
+`Host` 可由送出請求的一方偽造，因此未加密的 Port 只能綁定 `127.0.0.1`，不可對外發布；`docker-compose.yml` 已如此設定。
 
 此檢查在 Server 收到請求後才進行，無法保護已經送出的密碼；Client 對遠端主機必須直接使用 HTTPS／WSS。
 
@@ -37,8 +56,8 @@ token 有效 60 分鐘（`JWT_EXPIRE_MINUTES`）。使用中的 Client 以 `POST
 |---|---|---|---|---|
 | GET | `/health` | 否 | 200 | |
 | GET | `/health/db` | 否 | 200 | 503 資料庫無法連線 |
-| POST | `/register` | 否 | 201 `UserOut` | 409 帳號已存在 |
-| POST | `/login` | 否 | 200 `TokenResponse` | 401 帳號或密碼錯誤 |
+| POST | `/register` | 否 | 201 `UserOut` | 409 帳號已存在、429 嘗試次數過多 |
+| POST | `/login` | 否 | 200 `TokenResponse` | 401 帳號或密碼錯誤、429 嘗試次數過多 |
 | POST | `/login/refresh` | 需要，且裝置連線中 | 200 `TokenResponse` | 401 token 無效、403 沒有已認證的裝置連線 |
 | GET | `/users/{username}` | 是 | 200 `UserOut` | 401 token 無效、404 查無使用者 |
 | POST | `/devices` | 是 | 201 `DeviceOut` | 409 公鑰已註冊、422 公鑰格式錯誤 |
@@ -198,7 +217,7 @@ POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
 
 `WS /ws?token=<token>[&device_id=<uuid>]`
 
-- token 無效：close code `4401`。
+- token 無效，或連線期間登入到期：close code `4401`。
 - `device_id` 不存在、非本人或已撤銷：close code `4403`。
 - 帶 `device_id` 的連線必須先完成[裝置認證](#裝置認證challenge-response)，認證失敗：close code `4401`。
 - 傳送 `version` 2 訊息與金鑰協商封包必須帶 `device_id`。`sender_id`、`sender_device_id` 一律取自 token 與 `device_id`，Client 不得在 frame 中提供。
@@ -207,7 +226,7 @@ POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
 ### 解析規則
 
 - 只接受 text frame；binary frame 回 `invalid_message`。
-- JSON 必須為物件；拒絕重複 key、浮點數、`NaN`/`Infinity`，frame 上限 131072 字元。
+- JSON 必須為物件；拒絕重複 key、浮點數、`NaN`/`Infinity`，frame 上限 131072 字元。Docker 映像另將單一 WebSocket 訊息限制為 524288 bytes，超過時以 `1009` 關閉。
 - `v` 必須是整數 `1`；`type` 為 `message` 或 `key_exchange`；所有物件不接受未定義欄位。
 - 整數欄位（`v`、`version`、`sequence`）不接受字串或布林。
 - UUID 必須是小寫、含連字號的正規格式；`session_id` 必須是 UUIDv4。
@@ -428,6 +447,17 @@ Client 傳送：
 ```json
 { "v": 1, "type": "error", "code": "invalid_message", "detail": "invalid message" }
 ```
+
+`version` 2 訊息通過格式檢查後被拒絕或處理失敗時，另附 `ref`，內容取自該訊息：
+
+```json
+{ "v": 1, "type": "error", "code": "device_revoked", "detail": "recipient device revoked",
+  "ref": { "recipient_device_id": "<uuid>", "session_id": "<uuidv4>", "sequence": 1 } }
+```
+
+- `invalid_message`、`version` 1 訊息、金鑰協商與備份移轉的錯誤不含 `ref`。
+- `ref` 未經簽章，只能用來顯示哪一筆訊息失敗，不可作為信任或送達的依據。
+- 不支援 `ref` 的舊版 Client 會將此 frame 視為格式錯誤，Client 與 Server 須一起更新。
 
 | code | 原因 |
 |---|---|

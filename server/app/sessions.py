@@ -35,6 +35,11 @@ class LoginSessionService:
         self._session.commit()
         return login
 
+    def expires_at(self, claims: TokenClaims) -> datetime | None:
+        """登入的到期時間；已失效時回傳 None。"""
+        login_id = self._session.scalar(self._active(claims))
+        return self._session.get(LoginSession, login_id).expires_at if login_id else None
+
     def is_active(self, claims: TokenClaims) -> bool:
         return self._session.scalar(self._active(claims)) is not None
 

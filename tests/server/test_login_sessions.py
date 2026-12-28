@@ -1,3 +1,4 @@
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ import pytest
 from sqlalchemy import update
 from starlette.websockets import WebSocketDisconnect
 
+from app import login_expiry
 from app.auth import token_service
 from app.database import database
 from app.models import LoginSession
@@ -194,3 +196,40 @@ def test_recovery_identity_survives_a_token_extension(client, login):
         missing = f"/recovery/transfers/{uuid.uuid4()}"
         for token in (renewed, login.phone.token):
             assert client.get(missing, headers={"Authorization": f"Bearer {token}"}).status_code == 404
+
+
+def test_open_connections_close_when_the_login_expires(client, login):
+    set_times(login.phone.token, created=timedelta(minutes=-60), expires=timedelta(seconds=1))
+    with login.laptop.online() as laptop, login.phone.online() as phone:
+        with login.account.ws_raw(login.phone.id, token=login.phone.token) as pending:
+            assert pending.receive_json()["type"] == "auth_challenge"
+            assert closed_with(pending) == 4401
+        assert closed_with(phone) == 4401
+        laptop.send_json({"v": 1, "type": "unknown", "data": {}})
+        assert laptop.receive_json()["type"] == "error"
+
+
+def test_extended_login_keeps_the_connection_open(client, login):
+    set_times(login.phone.token, created=timedelta(minutes=-50), expires=timedelta(seconds=1))
+    with login.phone.online() as phone:
+        assert refresh(client, login.phone.token).status_code == 200
+        time.sleep(1.5)
+        phone.send_json({"v": 1, "type": "unknown", "data": {}})
+        assert phone.receive_json()["type"] == "error"
+
+
+def test_expiry_check_retries_after_a_database_failure(client, login, monkeypatch):
+    check, failures = login_expiry._remaining_seconds, []
+
+    def flaky(claims):
+        if not failures:
+            failures.append(claims)
+            raise RuntimeError("database unavailable")
+        return check(claims)
+
+    monkeypatch.setattr(login_expiry, "_remaining_seconds", flaky)
+    monkeypatch.setattr(login_expiry.LoginExpiryWatcher, "RETRY_SECONDS", 0.1)
+    set_times(login.phone.token, created=timedelta(minutes=-60), expires=timedelta(seconds=1))
+    with login.phone.online() as phone:
+        assert closed_with(phone) == 4401
+    assert failures
