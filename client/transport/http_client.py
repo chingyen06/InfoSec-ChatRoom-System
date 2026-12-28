@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from client.config import ClientSettings
+from client.config import ClientSettings, validate_transport_urls
 
 
 class HttpRequestError(ValueError):
@@ -128,7 +128,7 @@ class HttpClient:
                 raise ValueError
         except (ValueError, OverflowError):
             raise HttpRequestError("HTTP timeout must be a positive finite number") from None
-        self._base_url = settings.rest_url
+        self._base_url, _ = validate_transport_urls(settings.rest_url, settings.ws_url)
         self._timeout = float(timeout)
         self._opener = opener if opener is not None else build_opener(ProxyHandler({}), _NoRedirect())
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import math
 import sys
+from ipaddress import ip_address
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +18,11 @@ class ConfigurationError(ValueError):
     """Invalid configuration, with a message that excludes supplied values."""
 
 
-def _endpoint(value: str, name: str, schemes: set[str], *, base: bool = False) -> str:
+def _endpoint(value: str, name: str, schemes: set[str], *, base: bool = False, allow_query: bool = False) -> str:
     error = f"{name} must be an absolute {'/'.join(sorted(schemes))} URL without credentials, query or fragment"
     try:
-        if not value or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        if (type(value) is not str or not value or "\\" in value
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)):
             raise ValueError
         parts = urlsplit(value)
         if (
@@ -28,7 +30,7 @@ def _endpoint(value: str, name: str, schemes: set[str], *, base: bool = False) -
             or not parts.hostname
             or parts.username is not None
             or parts.password is not None
-            or "?" in value
+            or ("?" in value and not allow_query)
             or "#" in value
         ):
             raise ValueError
@@ -36,8 +38,32 @@ def _endpoint(value: str, name: str, schemes: set[str], *, base: bool = False) -
         _ = parts.port
     except ValueError:
         raise ConfigurationError(error) from None
+    if parts.scheme in {"http", "ws"}:
+        # Never resolve names to decide whether credentials may travel in plaintext.
+        local = parts.hostname == "localhost"
+        if not local:
+            try:
+                local = "%" not in parts.hostname and ip_address(parts.hostname).is_loopback
+            except ValueError:
+                local = False
+        if not local:
+            raise ConfigurationError("Remote client connections require HTTPS and WSS")
     path = parts.path.rstrip("/") if base else parts.path
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query if allow_query else "", ""))
+
+
+def validate_transport_urls(rest_url: str, ws_url: str) -> tuple[str, str]:
+    """Validate normal settings and injected transport settings before any I/O."""
+    rest = _endpoint(rest_url, "REST URL", {"http", "https"}, base=True)
+    websocket = _endpoint(ws_url, "WebSocket URL", {"ws", "wss"})
+    if (urlsplit(rest).scheme == "https") != (urlsplit(websocket).scheme == "wss"):
+        raise ConfigurationError("REST and WebSocket transport security must match")
+    return rest, websocket
+
+
+def validate_websocket_connection_url(url: str) -> str:
+    """The low-level connector receives the authenticated query, unlike settings."""
+    return _endpoint(url, "WebSocket URL", {"ws", "wss"}, allow_query=True)
 
 
 def _default_data_dir(environ: Mapping[str, str]) -> Path:
@@ -67,8 +93,9 @@ class ClientSettings:
             valid_setup = False
         if not valid_setup:
             raise ConfigurationError("Device connection setup limit is invalid")
-        object.__setattr__(self, "rest_url", _endpoint(self.rest_url, "REST URL", {"http", "https"}, base=True))
-        object.__setattr__(self, "ws_url", _endpoint(self.ws_url, "WebSocket URL", {"ws", "wss"}))
+        rest, websocket = validate_transport_urls(self.rest_url, self.ws_url)
+        object.__setattr__(self, "rest_url", rest)
+        object.__setattr__(self, "ws_url", websocket)
         level = self.log_level.upper()
         if level not in LOG_LEVELS:
             raise ConfigurationError("Log level must be DEBUG, INFO, WARNING, ERROR or CRITICAL")

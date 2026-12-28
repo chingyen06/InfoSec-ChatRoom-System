@@ -7,6 +7,7 @@ from tkinter import ttk
 from dataclasses import replace
 
 from client.application.auth import AuthenticatedResult, StaleOperationError
+from client.application.diagnostic_events import DiagnosticSummary
 from client.application.safety import SafetyState
 from client.ui.safety_state import LABELS as SAFETY_LABELS
 from client.application.browser import SessionView
@@ -19,13 +20,14 @@ from client.application.receive_events import ReceiveOutcome
 from client.domain.echo import EchoStatus
 from client.domain.receiving import ReceiveStatus
 from client.protocol.constants import MAX_PLAINTEXT_BYTES
-from client.ui.chat_state import ChatState, HANDSHAKE_LABELS, LIFECYCLE_LABELS, OUTBOX_LABELS, RECEIVE_LABELS, UiChatReply, transport_error_label
+from client.ui.chat_state import ChatState, DIAGNOSTIC_LABELS, HANDSHAKE_LABELS, LIFECYCLE_LABELS, OUTBOX_LABELS, RECEIVE_LABELS, UiChatReply, transport_error_label
 
 
 class ChatWindowMixin:
     def _init_chat(self):
         self.chat = ChatState()
         self._chat_epoch = 0
+        self._chat_selection_epoch = 0
         self._chat_poll_pending = False
         self._chat_next_poll = 0
         self._chat_busy = set()
@@ -155,6 +157,7 @@ class ChatWindowMixin:
         self._close_device_info()
         if advance_epoch:
             self._chat_epoch += 1
+            self._chat_selection_epoch += 1
             self._chat_poll_pending = False
             self.worker.cancel_channels("chat_")
         self.chat.reset(runtime_id)
@@ -176,6 +179,7 @@ class ChatWindowMixin:
 
     def _submit_chat(self, channel, operation):
         epoch = self._chat_epoch
+        selection_epoch = self._chat_selection_epoch
         context = self.session.context if self.session else None
         runtime = self.chat.runtime_id
         async def invoke(app):
@@ -183,12 +187,13 @@ class ChatWindowMixin:
                 if context is not None:
                     app.check_ui_action(context, runtime, updates=channel == "chat_updates",
                         strict_runtime=channel not in ("chat_updates", "chat_connect", "chat_safety"))
-                return UiChatReply(epoch, await operation(app), context=context, runtime_id=runtime)
+                return UiChatReply(epoch, await operation(app), context=context, runtime_id=runtime,
+                                   selection_epoch=selection_epoch)
             except StaleOperationError:
                 raise
             except Exception as error:
                 from client.ui.worker import error_notice
-                return UiChatReply(epoch, None, error_notice(error), context, runtime)
+                return UiChatReply(epoch, None, error_notice(error), context, runtime, selection_epoch)
         self.worker.submit(channel, invoke, report_discard=channel == "chat_updates")
 
     def _peer_selected(self, event=None):
@@ -202,9 +207,16 @@ class ChatWindowMixin:
         self._chat_controls()
 
     def _clear_selection(self):
-        connected = self._chat_connected
-        self._clear_chat(runtime_id=self.chat.runtime_id)
-        self._chat_connected = connected
+        # Changing a view must not cancel an encryption/commit owned by this login.
+        # Runtime retirement still uses _clear_chat and cancels all chat channels.
+        self._chat_selection_epoch += 1
+        self._close_device_info()
+        self.chat.text.clear()
+        self.message_input.delete("1.0", "end")
+        for tree in (self.history_tree, self.outbox_tree, self.receive_tree):
+            tree.selection_remove(tree.selection())
+        self.details.set("已清除選取內容；請選擇對方裝置或歷史紀錄。")
+        self._decorate_history()
         self._chat_controls()
 
     def refresh_safety(self):
@@ -421,7 +433,10 @@ class ChatWindowMixin:
 
     def _chat_event(self, event):
         self.chat.apply(event)
-        if isinstance(event, HandshakeIssue):
+        if isinstance(event, DiagnosticSummary):
+            text = "、".join(f"{DIAGNOSTIC_LABELS[kind]} {count} 件" for kind, count in event.counts)
+            self.status.set("已彙整重複提示：" + text + "。")
+        elif isinstance(event, HandshakeIssue):
             self.status.set(HANDSHAKE_LABELS.get(event.reason, "安全會話尚未就緒。"))
             if event.session_id:
                 self._disabled_sessions.add(event.session_id)
@@ -480,7 +495,9 @@ class ChatWindowMixin:
             if event.context != self.session.context:
                 continue
             self._chat_event(event)
-            if isinstance(event, (PlaintextReceived, ReceiveOutcome, EchoOutcome)):
+            if (isinstance(event, PlaintextReceived)
+                    or isinstance(event, ReceiveOutcome) and event.message_id is not None
+                    or isinstance(event, EchoOutcome) and event.local_id is not None):
                 refresh = True
         self.chat.sessions = {session.session_id: session for session in update.sessions[-128:]}
         self._disabled_sessions.intersection_update(self.chat.sessions)
@@ -510,6 +527,8 @@ class ChatWindowMixin:
         tagged = reply.value
         if type(tagged) is not UiChatReply or tagged.epoch != self._chat_epoch:
             return True
+        selection_changed = (tagged.selection_epoch is not None
+                             and tagged.selection_epoch != self._chat_selection_epoch)
         if tagged.context is not None and (self.session is None or
                 (tagged.context.scope, tagged.context.login_id) != (self.session.context.scope, self.session.context.login_id)):
             return True
@@ -520,12 +539,16 @@ class ChatWindowMixin:
                 return True
             self._chat_busy.discard({"chat_connect": "connect", "chat_handshake": "handshake", "chat_send": "send",
                                     "chat_receive": "receive", "chat_safety": "security", "chat_prepare": "prepare"}.get(reply.channel))
+            if selection_changed and reply.channel not in ("chat_updates", "chat_safety", "chat_connect", "chat_stop"):
+                self._chat_controls()
+                return True
             if tagged.notice.login_required:
                 self.logout()
                 self.status.set(tagged.notice.text)
                 return True
-            self.status.set(tagged.notice.text)
-            if reply.channel == "chat_handshake":
+            if not selection_changed:
+                self.status.set(tagged.notice.text)
+            if reply.channel == "chat_handshake" and not selection_changed:
                 self._peer_trust_states.clear()
                 self.refresh_trust_states()
             self._chat_controls()
@@ -553,6 +576,8 @@ class ChatWindowMixin:
             return True
         if result.context != self.session.context:
             return True
+        if selection_changed and reply.channel in ("chat_content", "chat_recent"):
+            return True
         if reply.channel == "chat_recent":
             self.status.set(f"已補抓 {result.value.fetched} 筆，新增 {result.value.inserted} 筆；最多最近 100 筆，非完整歷史。")
             self.refresh_conversations()
@@ -571,24 +596,30 @@ class ChatWindowMixin:
             return True
         elif reply.channel == "chat_prepare":
             self._chat_busy.discard("prepare")
-            self.status.set("已核對信任並準備接收；請由任一端協商安全會話。")
+            if not selection_changed:
+                self.status.set("已核對信任並準備接收；請由任一端協商安全會話。")
         elif reply.channel == "chat_handshake":
             self._chat_busy.discard("handshake")
-            self._chat_event(action.value)
+            if selection_changed:
+                self.chat.apply(action.value)
+            else:
+                self._chat_event(action.value)
         elif reply.channel == "chat_send":
             self._chat_busy.discard("send")
             result = action.value
             self._send_overrides[result.local_id] = result.status
-            self.status.set(self._send_label(result.local_id, self.chat.outbox.get(result.local_id)))
+            if not selection_changed:
+                self.status.set(self._send_label(result.local_id, self.chat.outbox.get(result.local_id)))
             self._render_outbox()
-            if self.outbox_tree.exists(result.local_id):
+            if not selection_changed and self.outbox_tree.exists(result.local_id):
                 self.outbox_tree.selection_set(result.local_id)
                 self.select_outbox()
         elif reply.channel == "chat_receive":
             self._chat_busy.discard("receive")
             self.chat.receive(action.value.message_id, action.value.status)
-            self.status.set(RECEIVE_LABELS.get(action.value.status, "接收狀態已更新。"))
-            self.refresh_history()
+            if not selection_changed:
+                self.status.set(RECEIVE_LABELS.get(action.value.status, "接收狀態已更新。"))
+                self.refresh_history()
         elif reply.channel == "chat_content":
             content = action.value
             selected = self.history_tree.selection()

@@ -15,15 +15,20 @@ from enum import StrEnum
 
 from client.application.auth import AuthState, AuthenticationRequired, StaleOperationError
 from client.application.context import ApplicationContractError, ContextStamp
+from client.application.diagnostic_events import DiagnosticKind, DiagnosticSummary, MAX_DIAGNOSTIC_COUNT
+from client.application.echo_events import EchoOutcome
 from client.application.events import ConnectionChanged, ConnectionState, FailureCode, OperationFailed
 from client.application.handshake_events import HandshakeFailure, HandshakeIssue
 from client.application.handshakes import HandshakeService
 from client.application.identity import DeviceIdentity
-from client.application.messaging_events import PlaintextReceived
+from client.application.messaging_events import PlaintextReceived, RemoteNotice
+from client.application.receive_events import ReceiveOutcome
 from client.application.outbox import OutboxService
 from client.application.receiving import ReceiveService
 from client.application.storage_work import StorageWork
 from client.domain.context import AccountScope, normalize_uuid
+from client.domain.echo import EchoStatus
+from client.domain.receiving import ReceiveStatus
 from client.storage.devices import DeviceRepository
 from client.storage.messages import MessageRepository
 from client.storage.outbox import OutboxRepository
@@ -46,6 +51,33 @@ class LifecycleStatus(StrEnum):
     DEVICE_AUTHENTICATION_FAILED = "device_authentication_failed"
     DEVICE_AUTHENTICATION_TIMEOUT = "device_authentication_timeout"
     DEVICE_UNAVAILABLE = "device_unavailable"
+    OVERLOADED = "overloaded"
+
+
+def _diagnostic(event):
+    """Fixed categories, rejection budget, and whether per-item metadata is absent."""
+    if isinstance(event, OperationFailed) and event.code == FailureCode.PROTOCOL_FAILED:
+        return DiagnosticKind.PROTOCOL, True, True
+    if isinstance(event, HandshakeIssue):
+        if event.reason == HandshakeFailure.PROTOCOL_FAILED:
+            return DiagnosticKind.PROTOCOL, True, event.session_id is None
+        if event.reason == HandshakeFailure.PEER_UNAVAILABLE:
+            return DiagnosticKind.PEER_UNAVAILABLE, False, event.session_id is None
+    if isinstance(event, EchoOutcome) and event.status in (
+            EchoStatus.INVALID, EchoStatus.MISMATCH, EchoStatus.CONFLICT, EchoStatus.NOT_FOUND,
+            EchoStatus.NOT_ATTEMPTED, EchoStatus.NOT_CONFIRMABLE, EchoStatus.STORAGE_FAILED):
+        return DiagnosticKind.ECHO, True, event.local_id is None and event.status != EchoStatus.STORAGE_FAILED
+    if isinstance(event, ReceiveOutcome) and event.status in (
+            ReceiveStatus.INVALID, ReceiveStatus.REJECTED, ReceiveStatus.REPLAY_REJECTED, ReceiveStatus.CONFLICT,
+            ReceiveStatus.MISSING_KEYS, ReceiveStatus.RECOVERY_REQUIRED, ReceiveStatus.DELIVERY_UNCERTAIN,
+            ReceiveStatus.BUFFER_FULL, ReceiveStatus.PENDING_SAVE_FAILED, ReceiveStatus.STATE_SAVE_FAILED):
+        return DiagnosticKind.RECEIVE, True, event.message_id is None and event.status == ReceiveStatus.INVALID
+    if isinstance(event, RemoteNotice):
+        if event.kind == "error":
+            return DiagnosticKind.REMOTE_ERROR, False, True
+        if event.kind == "key_exchange_ack":
+            return DiagnosticKind.REMOTE_ACK, False, True
+    return None
 
 
 class ContentStatus(StrEnum):
@@ -97,6 +129,9 @@ class _Run:
     plaintext: OrderedDict = field(default_factory=OrderedDict)
     denied_peers: set = field(default_factory=set)
     denied_sessions: set = field(default_factory=set)
+    diagnostic_seen: set = field(default_factory=set)
+    diagnostic_omitted: dict = field(default_factory=dict)
+    rejected: int = 0
 
     def accepts(self, origin):
         return (self.alive and self.owner._run is self and origin == self.context and self.owner._auth.accepts(origin)
@@ -137,8 +172,23 @@ class _Run:
         if isinstance(event, HandshakeIssue) and event.reason == HandshakeFailure.CONNECTION_LOST:
             owner._retire(LifecycleStatus.CONNECTION_LOST)
             return
+        diagnostic = _diagnostic(event)
+        if diagnostic is not None:
+            kind, rejected, fold = diagnostic
+            if rejected:
+                self.rejected += 1
+                if self.rejected >= owner._rejection_limit:
+                    owner._retire(LifecycleStatus.OVERLOADED)
+                    raise StaleOperationError()
+            if fold:
+                if kind in self.diagnostic_seen:
+                    self.diagnostic_omitted[kind] = min(
+                        MAX_DIAGNOSTIC_COUNT, self.diagnostic_omitted.get(kind, 0) + 1)
+                    return
+                self.diagnostic_seen.add(kind)
         if len(self.events) >= 256:
-            raise ApplicationContractError("Messaging event queue is full")
+            owner._retire(LifecycleStatus.OVERLOADED)
+            raise StaleOperationError()
         if isinstance(event, PlaintextReceived):
             peer = (event.header.sender_id, event.header.sender_device_id)
             if peer in self.denied_peers or event.header.session_id in self.denied_sessions:
@@ -154,10 +204,13 @@ class _Run:
 class MessagingLifecycle:
     def __init__(self, auth, database, directory, *, identity_provider=None, security_provider=None,
                  transport_factory=WebSocketTransport, cleanup_interval=30, permission_guard=None, stop_root=None,
-                 runtime_guard_factory=None, archive=None):
+                 runtime_guard_factory=None, archive=None, rejection_limit=256):
         self._archive = archive
         if type(cleanup_interval) not in (int, float) or not math.isfinite(cleanup_interval) or not 0 < cleanup_interval <= 300:
             raise ApplicationContractError("Messaging maintenance interval must be positive and bounded")
+        if type(rejection_limit) is not int or not 1 <= rejection_limit <= 4096:
+            raise ApplicationContractError("Messaging rejection limit must be between one and 4096")
+        self._rejection_limit = rejection_limit
         self._auth, self._database, self._directory = auth, database, directory
         self._identity, self._security, self._transport_factory = identity_provider, security_provider, transport_factory
         self._permission_guard = permission_guard
@@ -196,6 +249,8 @@ class MessagingLifecycle:
         run.alive = False
         run.events.clear()
         run.plaintext.clear()
+        run.diagnostic_seen.clear()
+        run.diagnostic_omitted.clear()
         if run.receiving is not None:
             run.receiving.retire()
         if run.outbox is not None:
@@ -394,6 +449,12 @@ class MessagingLifecycle:
             return ()
         events = tuple(run.events)
         run.events.clear()
+        if run.diagnostic_omitted:
+            counts = tuple((kind, run.diagnostic_omitted[kind]) for kind in DiagnosticKind
+                           if kind in run.diagnostic_omitted)
+            events += (DiagnosticSummary(run.context, counts),)
+        run.diagnostic_seen.clear()
+        run.diagnostic_omitted.clear()
         return events
 
     def drain_event_batch(self):

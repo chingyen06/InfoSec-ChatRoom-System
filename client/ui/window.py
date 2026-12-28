@@ -212,6 +212,7 @@ class BrowserWindow(ChatWindowMixin):
         self._peer_trace = self.peer_username.trace_add("write", self._peer_edited)
 
     def _peer_edited(self, *args):
+        self._search_username = None
         self._close_trust()
         self._close_revocation()
         self._clear_selection()

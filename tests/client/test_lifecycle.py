@@ -44,7 +44,7 @@ class ExistingIdentity:
         return self.identity if self.identity is not None and self.identity.scope == scope else None
 
 
-class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+class LifecycleFixture:
     async def asyncSetUp(self):
         self.harness = handshake_fixtures.HandshakeServiceTests()
         await self.harness.asyncSetUp()
@@ -99,6 +99,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         return next(event.message_id for event in reversed(self.collected)
                     if isinstance(event, ReceiveOutcome) and event.status == ReceiveStatus.DELIVERED)
 
+class LifecycleTests(LifecycleFixture, unittest.IsolatedAsyncioTestCase):
     async def test_missing_formal_provider_never_opens_socket_or_generates_identity(self):
         self.owner._security = None
         view = await self.owner.start(self.settings)

@@ -175,14 +175,16 @@ class SafetyUiTests(unittest.TestCase):
         self.root.update()
         w.message_input.insert("1.0", "old draft")
         w.chat.remember("old-message", "old plaintext")
-        epoch, context = w._chat_epoch, w.session.context
+        epoch, selection_epoch, context = w._chat_epoch, w._chat_selection_epoch, w.session.context
         w.peer_devices.selection_set(self.rest.second.device_id)
-        self.pump(lambda: w._chat_epoch != epoch)
+        self.pump(lambda: w._chat_selection_epoch != selection_epoch)
+        self.assertEqual(w._chat_epoch, epoch)
         self.assertEqual(w.message_input.get("1.0", "end-1c"), "")
         self.assertEqual(w.chat.text, {})
         self.assertNotIn("old plaintext", w.details.get())
         before = w.status.get()
-        w._reply(Reply("chat_send", UiChatReply(epoch, None, Notice("old failure", True), context)))
+        w._reply(Reply("chat_send", UiChatReply(epoch, None, Notice("old failure", True), context,
+            selection_epoch=selection_epoch)))
         self.assertIsNotNone(w.session)
         self.assertEqual(w.status.get(), before)
         w._reply(Reply("chat_send", UiChatReply(w._chat_epoch, None, Notice("old runtime", True),

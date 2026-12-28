@@ -2,9 +2,9 @@
 
 Sequence is decimal TEXT for uint64. BEGIN IMMEDIATE serializes tuple/id checks
 and claims across connections, without rewriting migrations or legacy frames.
-There is at most one unconfirmed attempted item for a local device: current
-server error frames have no request ID. Only M2-14 may establish STORED from an
-exact Sender Echo. A successful socket write deliberately remains SENDING.
+There is at most one unconfirmed attempted item per peer/device/session for a
+local device. Uncorrelated server errors cannot settle any item. Only an exact
+Sender Echo establishes STORED; a successful socket write remains SENDING.
 """
 
 import sqlite3
@@ -194,16 +194,19 @@ class OutboxRepository:
                     row = self._select(connection, local_id, sender)
                     if row is None or row["state"] not in ("pending", "unknown"):
                         return None
+                    self._restore(row)
                     check_delivery(connection, self.scope, sender, row["peer_id"], row["recipient_device_id"], replay=replay, stop_root=self.stop_root)
-                    # Gate the entire device connection, not merely this peer.
+                    # Retain uncertainty and ordering within this session without
+                    # letting an unavailable peer stop unrelated deliveries.
                     blocked = connection.execute(
                         "SELECT 1 FROM outbox WHERE server_url=? AND account_id=? AND sender_device_id=? "
+                        "AND peer_id=? AND recipient_device_id=? AND session_id=? "
                         "AND local_id<>? AND state IN ('sending','unknown') AND attempt_count>0 LIMIT 1",
-                        (self.scope.server_url, self.scope.account_id, sender, local_id),
+                        (self.scope.server_url, self.scope.account_id, sender, row["peer_id"],
+                         row["recipient_device_id"], row["session_id"], local_id),
                     ).fetchone()
                     if blocked:
                         return None
-                    self._restore(row)
                     device = connection.execute("SELECT status FROM local_devices WHERE server_url=? AND account_id=? AND device_id=?",
                                                 (self.scope.server_url, self.scope.account_id, sender)).fetchone()
                     if device is None or device[0] != "active":

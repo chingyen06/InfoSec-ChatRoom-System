@@ -236,8 +236,9 @@ class HttpClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(opener.calls[0][1], 10.0)
 
     async def test_real_urllib_redirect_processor_does_not_forward_credentials(self):
-        for status in (301, 302, 303, 307, 308):
-            with self.subTest(status=status):
+        for status, location in ((code, target) for code in (301, 302, 303, 307, 308)
+                                 for target in ("https://other.example.test/steal", "http://other.example.test/steal")):
+            with self.subTest(status=status, location=location):
                 calls = []
                 responses = []
 
@@ -245,7 +246,7 @@ class HttpClientTests(unittest.IsolatedAsyncioTestCase):
                     def default_open(self, request):
                         calls.append(request)
                         headers = Message()
-                        headers["Location"] = "https://other.example.test/steal"
+                        headers["Location"] = location
                         response = addinfourl(io.BytesIO(b""), headers, request.full_url, status)
                         response.msg = "Redirect"
                         responses.append(response)

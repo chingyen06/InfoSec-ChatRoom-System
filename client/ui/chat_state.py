@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from client.application.handshake_events import HandshakeFailure
+from client.application.diagnostic_events import DiagnosticKind
 from client.application.lifecycle import LifecycleStatus
 from client.application.messaging_events import HandshakeProgress, PlaintextReceived
 from client.domain.receiving import ReceiveStatus
@@ -21,6 +22,12 @@ LIFECYCLE_LABELS = {
     LifecycleStatus.DEVICE_AUTHENTICATION_FAILED: "裝置認證失敗，未開放聊天；請確認身分與伺服器設定。",
     LifecycleStatus.DEVICE_AUTHENTICATION_TIMEOUT: "裝置認證逾時，連線已停止；請重新確認後再連線。",
     LifecycleStatus.DEVICE_UNAVAILABLE: "裝置回報不可用；已停止連線，請重新查核，尚未確認本機永久撤銷。",
+    LifecycleStatus.OVERLOADED: "接收異常或待處理事件過多，連線已停止；請確認後重新連線並協商。",
+}
+DIAGNOSTIC_LABELS = {
+    DiagnosticKind.PROTOCOL: "協定拒絕", DiagnosticKind.RECEIVE: "接收異常",
+    DiagnosticKind.ECHO: "回聲拒絕", DiagnosticKind.PEER_UNAVAILABLE: "對方不可用提示",
+    DiagnosticKind.REMOTE_ERROR: "遠端錯誤提示", DiagnosticKind.REMOTE_ACK: "握手傳輸提示",
 }
 HANDSHAKE_LABELS = {
     HandshakeFailure.UNTRUSTED: "裝置信任尚未確認，已停止協商。",
@@ -77,6 +84,7 @@ class UiChatReply:
     notice: object = None
     context: object = None
     runtime_id: str | None = None
+    selection_epoch: int | None = None
 
 
 class ChatState:

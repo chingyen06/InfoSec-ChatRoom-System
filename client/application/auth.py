@@ -21,7 +21,7 @@ from typing import Any, Generic, Protocol, TypeVar
 from urllib.parse import quote
 
 from client.application.context import ApplicationContractError, ContextStamp, LoginContext
-from client.config import ClientSettings
+from client.config import ClientSettings, validate_transport_urls
 from client.domain.context import AccountScope, normalize_uuid
 from client.transport.http_client import HttpClient, HttpClientError, HttpResponseError
 
@@ -138,6 +138,7 @@ class AuthService:
 
     def __init__(self, settings: ClientSettings, *, client_factory: Callable[[ClientSettings], RestClient] = HttpClient,
                  clock: Callable[[], float] = time.monotonic):
+        validate_transport_urls(settings.rest_url, settings.ws_url)
         self._settings = settings
         self._factory = client_factory
         self._client = client_factory(settings)
@@ -205,6 +206,7 @@ class AuthService:
         self._invalidate(AuthState.SIGNED_OUT)
 
     def set_server(self, settings: ClientSettings) -> None:
+        validate_transport_urls(settings.rest_url, settings.ws_url)
         self.logout()
         client = self._factory(settings)
         self._settings, self._client = settings, client

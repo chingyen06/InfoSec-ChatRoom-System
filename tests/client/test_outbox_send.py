@@ -158,7 +158,7 @@ class OutboxSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.messenger.sent), 1)
         self.assertEqual(self.messenger.replayed, [])
 
-    async def test_other_intent_remains_pending_while_one_result_is_unconfirmed(self):
+    async def test_same_session_intent_remains_pending_while_one_result_is_unconfirmed(self):
         await self.send()
         second_id = str(uuid.uuid4())
         result = await self.send(second_id)

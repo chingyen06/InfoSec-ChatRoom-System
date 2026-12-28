@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from client.application.context import ApplicationContractError, LoginContext
 from client.application.events import ConnectionChanged, ConnectionState, FailureCode, OperationFailed, FrameReceived
+from client.config import validate_transport_urls
 from client.domain.context import AccountScope
 from client.transport.websocket_backend import WebSocketFailure, connect_websocket
 
@@ -94,6 +95,7 @@ class WebSocketTransport:
     def _url(self, context):
         if type(context) is not LoginContext:
             raise ApplicationContractError("WebSocket requires a LoginContext")
+        validate_transport_urls(self._settings.rest_url, self._settings.ws_url)
         if AccountScope(self._settings.rest_url, context.scope.account_id) != context.scope:
             raise ApplicationContractError("WebSocket settings must match the login server")
         parts, rest = urlsplit(self._settings.ws_url), urlsplit(self._settings.rest_url)

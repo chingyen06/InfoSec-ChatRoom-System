@@ -3,6 +3,8 @@
 import logging
 import ssl
 
+from client.config import ConfigurationError, validate_websocket_connection_url
+
 
 class WebSocketFailure(Exception):
     """Safe failure metadata; context is a credential-free ContextStamp only."""
@@ -27,6 +29,7 @@ class WebSocketFailure(Exception):
             "send_unknown": "WebSocket send result is unknown; frame was not retried",
             "frame_too_large": "WebSocket frame exceeds the transport limit",
             "dependency_missing": "Install client/requirements-member2.txt to enable WebSocket",
+            "insecure_transport": "WebSocket endpoint requires WSS or loopback WS",
         }[kind])
 
 
@@ -75,6 +78,10 @@ class _Socket:
 
 
 async def connect_websocket(url, *, open_timeout, close_timeout):
+    try:
+        url = validate_websocket_connection_url(url)
+    except ConfigurationError:
+        raise WebSocketFailure("insecure_transport") from None
     try:
         from websockets.asyncio.client import connect
         from websockets import exceptions

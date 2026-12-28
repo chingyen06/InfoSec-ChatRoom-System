@@ -109,10 +109,10 @@ class OutboxRepositoryTests(unittest.TestCase):
         row = self.repository.get(self.local_id, DEVICE)
         self.assertEqual((row.state, row.attempt_count), (OutboxState.SENDING, 1))
 
-    def test_unconfirmed_attempt_blocks_other_peers_until_matched_or_resolved(self):
+    def test_unconfirmed_attempt_blocks_the_same_peer_device_and_session(self):
         self.repository.enqueue(self.local_id, self.frame)
         second_id = str(uuid.uuid4())
-        self.repository.enqueue(second_id, prepared(self.context, sequence=2, peer=ALICE))
+        self.repository.enqueue(second_id, prepared(self.context, sequence=2))
         self.repository.claim(self.local_id, DEVICE)
         self.assertIsNone(self.repository.claim(second_id, DEVICE))
         self.repository.mark_unknown(self.local_id, DEVICE, 1)
