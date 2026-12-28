@@ -1,2 +1,2 @@
-cryptography>=44,<50
+cryptography>=49,<50
 pytest>=8,<10

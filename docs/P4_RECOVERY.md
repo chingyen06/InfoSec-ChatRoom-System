@@ -58,6 +58,9 @@ python -m pytest tests/recovery -q
 python -m client.recovery.cli demo
 ```
 
+跨裝置移轉需要 `cryptography` 49 以上，舊版仍可聊天，但無法移轉。Server 固定使用 46.0.7，兩者請安裝在不同的虛擬環境。
+執行正式 Client 請安裝 `client/requirements-member2.txt`。共用的 `client/requirements.txt` 須保留較寬的範圍，因為驗收映像會將它與 Server 套件一起安裝。
+
 ---
 
 ## 3. 模組呼叫範例（供 P2 整合參考）
