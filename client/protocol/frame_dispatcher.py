@@ -16,7 +16,7 @@ from .constants import (
     HANDSHAKE_RESPONSE,
     CONFIRMATION_TYPE,
 )
-from .envelope import SecureMessageEnvelope
+from .envelope import SecureMessageEnvelope, _validate_sequence
 from .errors import (
     InvalidFieldError,
     InvalidVerificationKeyError,
@@ -39,6 +39,24 @@ _PAYLOAD_TYPES = (
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class ErrorReference:
+    """Unauthenticated pointer to the message a server error answers."""
+
+    recipient_device_id: str
+    session_id: str
+    sequence: int
+
+    def __post_init__(self):
+
+        _validate_uuid(self.recipient_device_id, "recipient_device_id")
+        _validate_uuid(self.session_id, "session_id", require_v4=True)
+        _validate_sequence(self.sequence)
+
+
+_REFERENCE_FIELDS = {"recipient_device_id", "session_id", "sequence"}
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class TransportNotice:
     """Unauthenticated. Never change session state based on a notice."""
 
@@ -46,6 +64,7 @@ class TransportNotice:
     session_id: str | None = None
     payload_type: str | None = None
     code: str | None = None
+    ref: ErrorReference | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -60,13 +79,20 @@ def _notice(frame: dict) -> TransportNotice:
 
     if frame["type"] == "error":
 
-        if set(frame) != {"v", "type", "code", "detail"} or any(
+        if set(frame) - {"ref"} != {"v", "type", "code", "detail"} or any(
             type(frame[name]) is not str or not frame[name]
             for name in ("code", "detail")
         ):
             raise InvalidFieldError("invalid error notice")
 
-        return TransportNotice("error", code=frame["code"])
+        ref = None
+
+        if "ref" in frame:
+            if type(frame["ref"]) is not dict or set(frame["ref"]) != _REFERENCE_FIELDS:
+                raise InvalidFieldError("invalid error reference")
+            ref = ErrorReference(**frame["ref"])
+
+        return TransportNotice("error", code=frame["code"], ref=ref)
 
     data = frame.get("data")
 

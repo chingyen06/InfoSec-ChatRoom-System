@@ -1,5 +1,6 @@
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -96,7 +97,7 @@ class MessageService:
                 Message.sender_device_id == sender_device_id,
                 Message.recipient_device_id == body.recipient_device_id,
                 Message.session_id == body.session_id,
-                Message.sequence == body.sequence,
+                Message.sequence == Decimal(body.sequence),  # int 會被當成 bigint，超過 2^63 時溢位
             )
         )
 

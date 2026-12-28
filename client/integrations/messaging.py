@@ -26,6 +26,7 @@ from client.application.messaging_events import (
     HandshakeProgress,
     MessageHeader,
     PlaintextReceived,
+    MessageReference,
     RemoteNotice,
     SenderEchoReceived,
     SessionSnapshot,
@@ -184,7 +185,9 @@ class MessagingBridge:
                 return HandshakeProgress(self._context, self._snapshot(result.session),
                                          _encode(result.outgoing_frame) if result.outgoing_frame is not None else None)
             if isinstance(result, TransportNotice):
-                return RemoteNotice(self._context, result.kind, result.session_id, result.payload_type, result.code)
+                ref = result.ref and MessageReference(
+                    result.ref.recipient_device_id, result.ref.session_id, result.ref.sequence)
+                return RemoteNotice(self._context, result.kind, result.session_id, result.payload_type, result.code, ref)
             if isinstance(result, SenderEcho):
                 message = result.message
                 header = message.envelope.header

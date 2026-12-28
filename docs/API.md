@@ -448,6 +448,17 @@ Client 傳送：
 { "v": 1, "type": "error", "code": "invalid_message", "detail": "invalid message" }
 ```
 
+`version` 2 訊息通過格式檢查後被拒絕或處理失敗時，另附 `ref`，內容取自該訊息：
+
+```json
+{ "v": 1, "type": "error", "code": "device_revoked", "detail": "recipient device revoked",
+  "ref": { "recipient_device_id": "<uuid>", "session_id": "<uuidv4>", "sequence": 1 } }
+```
+
+- `invalid_message`、`version` 1 訊息、金鑰協商與備份移轉的錯誤不含 `ref`。
+- `ref` 未經簽章，只能用來顯示哪一筆訊息失敗，不可作為信任或送達的依據。
+- 不支援 `ref` 的舊版 Client 會將此 frame 視為格式錯誤，Client 與 Server 須一起更新。
+
 | code | 原因 |
 |---|---|
 | `invalid_message` | JSON、欄位、型別、Base64、UUID、版本或長度範圍不符 |

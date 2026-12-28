@@ -23,6 +23,7 @@ from app.models import User
 from app.rate_limit import FramePacer
 from app.routing import ServiceError
 from app.schemas import (
+    PROTOCOL_VERSION,
     KeyExchangeSend,
     MessageOut,
     MessageSend,
@@ -64,6 +65,13 @@ def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     if frame.type == "key_exchange":
         return KeyExchangeSend.model_validate(frame.data)
     return MessageSend.model_validate(frame.data)
+
+
+def _error_reference(body: MessageSend | KeyExchangeSend) -> dict | None:
+    """讓 Client 對應到被拒絕的加密訊息；其他 frame 沒有 `sequence`，不提供。"""
+    if not isinstance(body, MessageSend) or body.version < PROTOCOL_VERSION:
+        return None
+    return body.model_dump(mode="json", include={"recipient_device_id", "session_id", "sequence"})
 
 
 def _is_active_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
@@ -132,13 +140,15 @@ class ConnectionHandler:
             else:
                 await self._deliver_message(body)
         except ServiceError as error:
-            await self._websocket.send_json(error_frame(error.code, error.detail))
+            await self._websocket.send_json(error_frame(error.code, error.detail, _error_reference(body)))
         except WebSocketDisconnect:
             raise
         except Exception as error:
             # 例外訊息可能含封包內容，只記錄型別
             logger.error("frame handling failed: %s", type(error).__name__)
-            await self._websocket.send_json(error_frame("server_error", "temporary server error, retry later"))
+            await self._websocket.send_json(
+                error_frame("server_error", "temporary server error, retry later", _error_reference(body))
+            )
 
     async def _deliver_message(self, body: MessageSend) -> None:
         stored = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
