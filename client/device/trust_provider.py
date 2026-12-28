@@ -12,7 +12,8 @@ from client.device.trust import TrustError
 from client.device.trust_resolver import TrustResolver
 from client.integrations.handshake_security import TrustedKeyCache
 from client.protocol.errors import SessionKeyError
-from client.protocol.frame_dispatcher import TrustedKeyResolver
+from client.protocol.frame_dispatcher import TransportNotice, TrustedKeyResolver
+from client.protocol.messaging_adapter import AuthenticatedMessage, SenderEcho
 
 
 class TrustedHandshakeProvider:
@@ -103,12 +104,27 @@ class _TrustedAdapter:
                     self.invalidate_peer(device)
 
     def _expire(self):
-        stale = False
+        stale = set()
         for user, device in tuple(self._peers):
             if self._current(self._trust.store.scope, user, device) is None:
                 self.invalidate_peer(device)
-                stale = True
+                stale.add((user, device))
         return stale
+
+    @staticmethod
+    def _affected(result, kwargs, stale):
+        if "peer_user_id" in kwargs:
+            return (kwargs["peer_user_id"], kwargs["peer_device_id"]) in stale
+        if isinstance(result, AuthenticatedMessage):
+            return (result.header.sender_id, result.header.sender_device_id) in stale
+        if isinstance(result, SenderEcho):
+            header = result.message.envelope.header
+            return (header.recipient_id, header.recipient_device_id) in stale
+        if isinstance(result, TransportNotice):
+            return False
+        # HandshakeAction and SessionInfo carry the verified session identity.
+        info = getattr(result, "session", result)
+        return (info.peer_user_id, info.peer_device_id) in stale
 
     def _run(self, operation, *args, **kwargs):
         try:
@@ -127,7 +143,8 @@ class _TrustedAdapter:
             self._expire()
             result = operation(*args, **kwargs)
             # Trust may expire or be withdrawn during signature or AEAD verification.
-            if self._expire() or not self._trust._storage_current():
+            stale = self._expire()
+            if not self._trust._storage_current() or (stale and self._affected(result, kwargs, stale)):
                 raise SessionKeyError("Peer trust changed during operation")
             self._adapter._check_binding()
             return result

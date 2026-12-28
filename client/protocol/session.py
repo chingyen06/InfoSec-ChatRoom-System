@@ -656,6 +656,9 @@ class SessionRegistry:
     the lifetime of this registry.
     """
 
+    MAX_SESSIONS = 256
+    MAX_USED_IDS = 65536
+
     def __init__(
         self,
         *,
@@ -726,6 +729,14 @@ class SessionRegistry:
                 raise SessionStateError(
                     "only pending sessions may be registered"
                 )
+
+            # Never evict a live session or forget a used ID to admit a new one.
+            if len(self._used_ids) >= self.MAX_USED_IDS:
+                raise SessionLimitError("session ID budget exhausted; renew adapter")
+            if len(self._sessions) >= self.MAX_SESSIONS:
+                self.cleanup_inactive()
+                if len(self._sessions) >= self.MAX_SESSIONS:
+                    raise SessionLimitError("too many sessions")
 
             self._sessions[
                 session.session_id

@@ -73,7 +73,7 @@ def test_real_provider_noncanonical_frame_order_and_reconnect(vault_root, bindin
     assert len(signatures) == 2
 
 
-@pytest.mark.parametrize("case", ["binary", "extra", "duplicate", "bool", "wrong_frame", "wrong_server",
+@pytest.mark.parametrize("case", ["oversize", "binary", "extra", "duplicate", "bool", "wrong_frame", "wrong_server",
                                   "wrong_url", "wrong_account", "wrong_device", "missing_connection"])
 def test_reject_before_unlock(case, binding, vault_root):
     context, identity = binding
@@ -95,7 +95,9 @@ def test_reject_before_unlock(case, binding, vault_root):
     elif case == "missing_connection":
         del frame["data"]["connection_id"]
     raw = json.dumps(frame)
-    if case == "binary":
+    if case == "oversize":
+        raw += " " * 8192
+    elif case == "binary":
         raw = raw.encode()
     elif case == "duplicate":
         raw = '{"v":1,' + raw[1:]

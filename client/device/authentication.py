@@ -14,6 +14,7 @@ from client.protocol.canonical import canonical_json_bytes, strict_json_loads
 from client.transport.websocket_backend import WebSocketFailure
 
 
+_MAX_AUTH_FRAME_BYTES = 8192
 _REJECTIONS = {"auth_required", "auth_failed", "challenge_expired", "invalid_message", "device_revoked"}
 
 
@@ -26,9 +27,11 @@ class AuthenticationRejected(DeviceError):
 
 
 def _data(raw, expected):
-    if type(raw) is not str:
+    if type(raw) is not str or len(raw) > _MAX_AUTH_FRAME_BYTES:
         raise AuthenticationRejected()
     try:
+        if len(raw.encode("utf-8")) > _MAX_AUTH_FRAME_BYTES:
+            raise AuthenticationRejected()
         frame = strict_json_loads(raw)
     except ValueError:
         raise AuthenticationRejected() from None
