@@ -25,6 +25,7 @@ FORMAL = (
     "tests/member2_backend/device_reconnect.py",
     "tests/member2_backend/trust_flow.py",
     "tests/member2_backend/revocation_flow.py",
+    "tests/member2_backend/error_ref_flow.py",
     "tests/member2_backend/safety_flow.py",
     "tests/member2_backend/formal_matrix.py",
     "tests/member2_backend/process_restart.py",

@@ -142,6 +142,10 @@ class _Run:
             if isinstance(event, PlaintextReceived):
                 raise StaleOperationError()
             return
+        if isinstance(event, RemoteNotice) and event.kind == "error" and event.ref is not None:
+            event = self.outbox.match_notice(event) if self.outbox is not None else None
+            if event is None:
+                return  # Unknown, duplicate, expired or another connection's reference.
         owner = self.owner
         if isinstance(event, OperationFailed):
             authentication_status = {

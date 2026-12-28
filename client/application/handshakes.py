@@ -395,8 +395,8 @@ class HandshakeService:
         elif isinstance(event, PlaintextReceived):
             await self._validate_plaintext(event)
         elif isinstance(event, RemoteNotice):
-            if event.kind == "error" and event.code == "device_offline":
-                # No request/session ID exists in error frames. Do not infer an
+            if event.kind == "error" and event.code == "device_offline" and event.ref is None:
+                # Key-exchange errors have no message reference. Do not infer an
                 # affected session, revoke trust or change cryptographic state.
                 self._issue(HandshakeFailure.PEER_UNAVAILABLE)
         self._publish(event)

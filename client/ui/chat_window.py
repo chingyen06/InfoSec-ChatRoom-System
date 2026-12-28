@@ -16,6 +16,7 @@ from client.application.handshake_events import HandshakeIssue
 from client.application.lifecycle import ContentStatus, LifecycleStatus
 from client.application.messaging_events import HandshakeProgress, PlaintextReceived, RemoteNotice
 from client.application.outbox import SendStatus
+from client.application.outbox_events import OutboxNotice
 from client.application.receive_events import ReceiveOutcome
 from client.domain.echo import EchoStatus
 from client.domain.receiving import ReceiveStatus
@@ -426,7 +427,7 @@ class ChatWindowMixin:
             self._submit_chat("chat_recent", lambda app: app.refresh_recent_history(peer, device_id=device))
 
     def _send_label(self, local_id, item=None):
-        if local_id in self._confirmed:
+        if local_id in self._confirmed or item is not None and item.state == "stored":
             return OUTBOX_LABELS["stored"]
         special = self._send_overrides.get(local_id)
         labels = {SendStatus.LOCAL_SAVE_FAILED: "本機保存失敗（原加密結果仍在記憶體）",
@@ -434,7 +435,11 @@ class ChatWindowMixin:
                   SendStatus.NOT_READY: "會話未就緒／未送出", SendStatus.STORAGE_UNAVAILABLE: "本機儲存無法使用／未送出"}
         transient = {SendStatus.AWAITING_CONFIRMATION: "等待伺服器確認", SendStatus.RESULT_UNKNOWN: "結果不明",
                      SendStatus.QUEUE_BLOCKED: "待送出（前一筆尚待確認）"}
-        return labels.get(special, OUTBOX_LABELS.get(item.state, "準備中") if item else transient.get(special, "準備中"))
+        label = labels.get(special, OUTBOX_LABELS.get(item.state, "準備中") if item else transient.get(special, "準備中"))
+        notice = self.chat.send_notices.get(local_id)
+        if notice is not None and self.chat._notice_current(notice):
+            label += "（伺服器提示，結果未確認）"
+        return label
 
     def _render_outbox(self):
         selected = self.outbox_tree.selection()
@@ -454,7 +459,10 @@ class ChatWindowMixin:
         if selected and self.message_tabs.select() == str(self.outbox_tab):
             local_id = selected[0]
             text = self.chat.text.get("local:" + local_id, "本次明文已不可用；重試只會使用原加密封包。")
-            self.details.set(self._send_label(local_id, self.chat.outbox.get(local_id)) + "\n" + text)
+            notice = self.chat.send_notices.get(local_id)
+            hint = (transport_error_label(notice.code) + "\n此為未簽章的封包提示，不代表送達或本機撤銷。\n"
+                    if notice is not None and self.chat._notice_current(notice) else "")
+            self.details.set(self._send_label(local_id, self.chat.outbox.get(local_id)) + "\n" + hint + text)
         self._chat_controls()
 
     def _decorate_history(self):
@@ -469,6 +477,9 @@ class ChatWindowMixin:
                 self.history_tree.item(message_id, values=(row.created_at, row.direction, preview, label))
 
     def _chat_event(self, event):
+        if isinstance(event, OutboxNotice) and (self.session is None or event.context != self.session.context
+                                               or event.local_id in self._confirmed):
+            return
         if isinstance(event, PlaintextReceived) and (event.header.sender_id, event.header.sender_device_id) in self.chat.denied_peers:
             return
         if isinstance(event, HandshakeProgress) and (event.session.peer_user_id, event.session.peer_device_id) in self.chat.denied_peers:
@@ -492,11 +503,21 @@ class ChatWindowMixin:
                 # Keep the last error available when a subsequent timeout or ACK
                 # updates the status bar. This metadata never changes trust.
                 self.transport_notice.set("最近傳輸錯誤：" + text)
+        elif isinstance(event, OutboxNotice):
+            if self.chat.send_notices.get(event.local_id) is not event:
+                return
+            text = "送件 " + event.local_id + "：" + transport_error_label(event.code)
+            self.status.set(text + "；結果仍未確認。")
+            self.transport_notice.set("最近傳輸錯誤：" + text + "（未簽章的封包提示）")
+            self._render_outbox()
+            if self.outbox_tree.selection() == (event.local_id,):
+                self.select_outbox()
         elif isinstance(event, ReceiveOutcome):
             self.chat.receive(event.message_id, event.status)
             self.status.set(RECEIVE_LABELS.get(event.status, "訊息處理狀態已更新。"))
         elif isinstance(event, EchoOutcome):
             if event.status in (EchoStatus.CONFIRMED, EchoStatus.DUPLICATE):
+                self.chat.send_notices.pop(event.local_id, None)
                 self._confirmed[event.local_id] = event.server_message_id
                 while len(self._confirmed) > 256:
                     self._confirmed.pop(next(iter(self._confirmed)))
@@ -505,6 +526,8 @@ class ChatWindowMixin:
                     self.chat.remember(event.server_message_id, text,
                         peer=self.chat.text_peers.get("local:" + event.local_id))
                 self.status.set(OUTBOX_LABELS["stored"])
+                if self.outbox_tree.selection() == (event.local_id,):
+                    self.select_outbox()
             elif event.status not in (EchoStatus.IGNORED, EchoStatus.INCOMING, EchoStatus.NOT_MESSAGE):
                 self.status.set("送件回聲未能確認，請查看本機送件狀態。")
 
@@ -533,6 +556,8 @@ class ChatWindowMixin:
         if self._safety is not None:
             self.device_status.set(SAFETY_LABELS[self._safety.state])
         refresh = False
+        self.chat.outbox = {item.local_id: item for item in update.outbox}
+        self.chat.prune_notices()
         for event in batch.events:
             if event.context != self.session.context:
                 continue
@@ -544,7 +569,6 @@ class ChatWindowMixin:
         self.chat.sessions = {session.session_id: session for session in update.sessions[-128:]
                               if (session.peer_user_id, session.peer_device_id) not in self.chat.denied_peers}
         self._disabled_sessions.intersection_update(self.chat.sessions)
-        self.chat.outbox = {item.local_id: item for item in update.outbox}
         self._render_outbox()
         self._render_receives()
         self._decorate_history()
@@ -650,6 +674,9 @@ class ChatWindowMixin:
         elif reply.channel == "chat_send":
             self._chat_busy.discard("send")
             result = action.value
+            notice = self.chat.send_notices.get(result.local_id)
+            if notice is not None and notice.attempt_count != result.attempt_count:
+                self.chat.send_notices.pop(result.local_id, None)
             self._send_overrides[result.local_id] = result.status
             if not selection_changed:
                 self.status.set(self._send_label(result.local_id, self.chat.outbox.get(result.local_id)))

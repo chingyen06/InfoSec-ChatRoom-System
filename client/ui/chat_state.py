@@ -7,6 +7,7 @@ from client.application.handshake_events import HandshakeFailure
 from client.application.diagnostic_events import DiagnosticKind
 from client.application.lifecycle import LifecycleStatus
 from client.application.messaging_events import HandshakeProgress, PlaintextReceived
+from client.application.outbox_events import OutboxNotice
 from client.domain.receiving import ReceiveStatus
 
 LIFECYCLE_LABELS = {
@@ -96,6 +97,7 @@ class ChatState:
         self.sessions = {}
         self.receive_status = OrderedDict()
         self.outbox = {}
+        self.send_notices = OrderedDict()
         self.text = OrderedDict()
         self.text_peers = {}
         self.denied_peers, self.denied_sessions = set(), set()
@@ -125,6 +127,9 @@ class ChatState:
     def forget_peer(self, user, device):
         peer = user, device
         self.denied_peers.add(peer)
+        for identifier, notice in tuple(self.send_notices.items()):
+            if (notice.peer_id, notice.recipient_device_id) == peer:
+                self.send_notices.pop(identifier, None)
         for sid, item in tuple(self.sessions.items()):
             if (item.peer_user_id, item.peer_device_id) == peer:
                 self.denied_sessions.add(sid)
@@ -135,12 +140,29 @@ class ChatState:
                 self.text_peers.pop(identifier, None)
 
     def apply(self, event):
+        if isinstance(event, OutboxNotice):
+            if self._notice_current(event):
+                self.send_notices[event.local_id] = event
+                while len(self.send_notices) > 64:
+                    self.send_notices.popitem(last=False)
         if isinstance(event, HandshakeProgress):
             if (event.session.peer_user_id, event.session.peer_device_id) not in self.denied_peers:
                 self.sessions[event.session.session_id] = event.session
         if isinstance(event, PlaintextReceived):
             self.remember(event.unsigned_server_id, event.plaintext.decode("utf-8", errors="replace"),
                           peer=(event.header.sender_id, event.header.sender_device_id))
+
+    def _notice_current(self, notice):
+        row = self.outbox.get(notice.local_id)
+        return (row is not None and (notice.peer_id, notice.recipient_device_id) not in self.denied_peers
+                and row.state in ("sending", "unknown")
+                and (row.peer_id, row.recipient_device_id, row.session_id, row.attempts)
+                == (notice.peer_id, notice.recipient_device_id, notice.session_id, notice.attempt_count))
+
+    def prune_notices(self):
+        for identifier, notice in tuple(self.send_notices.items()):
+            if not self._notice_current(notice):
+                self.send_notices.pop(identifier, None)
 
     def receive(self, message_id, status):
         if message_id is not None:
