@@ -76,9 +76,8 @@ class SourceApproval:
         ref = validate_backup_ref(request.backup_ref)
         raw, envelope, messages = manager._verified_snapshot(account, ref)
         header = envelope.header
-        ids = _archive_ids(manager._repository, messages, source=ctx)
         self._original_digest = digest(raw)
-        raw, header, ids = self._prepare(account, ref, messages, raw, header, ids)
+        raw, header, ids = self._prepare(account, ref, messages, raw, header)
         now = int(time())
         self._terms = RecoveryTerms(ctx.scope, endpoint.server_id, str(request.request_id), str(uuid4()),
                                     ctx.device_id, endpoint.target_device, endpoint.source, endpoint.target,
@@ -87,8 +86,9 @@ class SourceApproval:
         _check_snapshot(self._terms, raw, header)
         self.check()
 
-    def _prepare(self, account, ref, messages, raw, header, ids):
-        return raw, header, ids
+    def _prepare(self, account, ref, messages, raw, header):
+        """These exact bytes are bound, so every copy must be usable."""
+        return raw, header, _archive_ids(self._repo, messages, source=self._endpoint.context)
 
     @property
     def terms(self):

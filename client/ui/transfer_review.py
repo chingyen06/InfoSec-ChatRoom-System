@@ -6,6 +6,10 @@ from tkinter import messagebox
 from client.application.recovery_transfer import TransferReview
 
 
+def omitted_text(count):
+    return f"\n{count} 則歷史副本已到期、金鑰已失效，或你已撤銷對方的信任，只保留密文。" if count else ""
+
+
 def confirm_transfer(parent, review):
     if type(review) is not TransferReview:
         return False
