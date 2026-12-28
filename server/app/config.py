@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 60
     # 同一次登入延長 token 的總時限，從輸入密碼起算
     login_max_minutes: int = Field(default=720, gt=0)
+    login_attempts_per_minute: int = Field(default=10, gt=0)
+    auth_requests_per_minute: int = Field(default=60, gt=0)
+    ws_frames_per_second: int = Field(default=20, gt=0)
+    ws_frame_burst: int = Field(default=200, gt=0)
     server_id: str = "infosec-chatroom"
     http_allowed_hosts: str = "localhost,127.0.0.1,::1,server"
     device_challenge_ttl_seconds: int = 60

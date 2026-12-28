@@ -39,6 +39,15 @@ class HandshakeProgress:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class MessageReference:
+    """Unauthenticated; match it against an exact Outbox row before showing a reason."""
+
+    recipient_device_id: str
+    session_id: str
+    sequence: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class RemoteNotice:
     """Unauthenticated ACK/error metadata; never establishes trust or delivery."""
 
@@ -47,6 +56,7 @@ class RemoteNotice:
     session_id: str | None
     payload_type: str | None
     code: str | None
+    ref: MessageReference | None = None
 
     def __post_init__(self):
         _origin(self.context)

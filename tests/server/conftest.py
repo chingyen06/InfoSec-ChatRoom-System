@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 
 os.environ["HTTP_ALLOWED_HOSTS"] = "testserver,localhost,127.0.0.1"
+os.environ["AUTH_REQUESTS_PER_MINUTE"] = "100000"
 
 from app.main import app  # noqa: E402
 
