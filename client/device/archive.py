@@ -6,7 +6,7 @@ from time import time
 
 from client.crypto.encryption import decrypt_message, encrypt_message
 from client.crypto.serialization import decode_base64, encode_base64
-from client.device.archive_keys import ArchiveError, RETENTION
+from client.device.archive_keys import ArchiveError, ArchiveKeyGone, ArchiveOmitted, RETENTION
 from client.protocol.canonical import canonical_envelope_bytes, canonical_json_bytes, strict_json_loads
 from client.protocol.constants import MAX_PLAINTEXT_BYTES
 from client.protocol.envelope import SecureMessageEnvelope
@@ -16,7 +16,7 @@ _DOMAIN = b"InfoSec-ChatRoom/history/archive/v1\x00"
 MAX_RECORD = 70000
 
 
-class ArchiveExpired(ArchiveError):
+class ArchiveExpired(ArchiveOmitted):
     """Only raised after verifying the record and its capture timestamp."""
 
 
@@ -123,7 +123,7 @@ def open_record(grant, message, blob):
         binding = _binding(grant, message, row["kind"], row.get("origin"))
         value = _decrypt(grant, binding, row)
         return row["kind"], row["captured"], value
-    except ArchiveExpired:
+    except (ArchiveExpired, ArchiveKeyGone):
         raise
     except Exception:
         raise ArchiveError("Invalid or expired archive record") from None

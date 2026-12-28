@@ -8,6 +8,7 @@ from tkinter import ttk
 
 from client.application.auth import AuthenticatedResult
 from client.application.backups import BackupStatus
+from client.ui.transfer_review import omitted_text
 
 
 LABELS = {
@@ -197,12 +198,17 @@ class RecoveryDialog:
         if value.status == BackupStatus.BACKED_UP:
             names = tuple(self.entry.cget("values"))
             self.entry.configure(values=tuple(dict.fromkeys((value.backup_ref, *names)))[:100])
-            self.result.set(f"加密備份已建立：{value.backup_ref}\n共 {value.total} 筆，{value.bytes_written} bytes。")
+            self.result.set(f"加密備份已建立：{value.backup_ref}\n共 {value.total} 筆，{value.bytes_written} bytes。"
+                            + omitted_text(value.copies_omitted)
+                            + (f"\n超過備份上限，{value.unverified_omitted} 筆未驗證的訊息未放入備份。"
+                               if value.unverified_omitted else ""))
         elif value.status == BackupStatus.PREVIEW_READY:
             self.preview_id = value.preview_id
-            self.result.set(f"檢查通過，尚未匯入：可新增 {value.inserted} 筆，重複 {value.skipped} 筆。\n確認後只恢復歷史信封，不會自動傳送。")
+            self.result.set(f"檢查通過，尚未匯入：可新增 {value.inserted} 筆，重複 {value.skipped} 筆。\n確認後只恢復歷史信封，不會自動傳送。"
+                            + omitted_text(value.copies_omitted))
         elif value.status == BackupStatus.RESTORED:
-            self.result.set(f"同裝置恢復完成：新增 {value.inserted} 筆，略過重複 {value.skipped} 筆。\n聊天內容仍需可用的歷史金鑰。")
+            self.result.set(f"同裝置恢復完成：新增 {value.inserted} 筆，略過重複 {value.skipped} 筆。\n聊天內容仍需可用的歷史金鑰。"
+                            + omitted_text(value.copies_omitted))
             self.parent.refresh_conversations()
             self.parent.refresh_history()
         else:
