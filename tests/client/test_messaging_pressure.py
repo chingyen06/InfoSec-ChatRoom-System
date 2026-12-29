@@ -23,7 +23,9 @@ from client.domain.receiving import ReceiveStatus
 from client.protocol.canonical import MAX_JSON_BYTES
 from client.storage.outbox import OutboxRepository, OutboxState
 from tests.client.test_lifecycle import LifecycleFixture, SECRET
+from tests.client.test_messages import BOB
 from tests.client.test_messaging_bridge_protocol import relay
+from tests.client.test_schema_v2 import PEER_DEVICE
 
 
 class MessagingPressureTests(LifecycleFixture, unittest.IsolatedAsyncioTestCase):
@@ -236,8 +238,9 @@ class MessagingPressureTests(LifecycleFixture, unittest.IsolatedAsyncioTestCase)
             frames.append(FrameReceived(self.context, json.dumps(data)))
         for frame in frames:
             await self.wires[-1].queue.put(frame)
-        await self.until(lambda: self.owner.view.status == LifecycleStatus.OVERLOADED)
-        self.assertEqual(run.rejected, 8)
+        await self.until(lambda: self.wires[-1].queue.empty() and run.sender_rejections == {(BOB, PEER_DEVICE): 8})
+        self.assertEqual(self.owner.view.status, LifecycleStatus.CONNECTED)
+        self.assertEqual(run.rejected, 0)
         self.assertFalse(run.plaintext)
         with closing(self.database.connect()) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM envelopes").fetchone()[0], 8)
