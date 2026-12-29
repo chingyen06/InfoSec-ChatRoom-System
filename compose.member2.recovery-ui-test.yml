@@ -1,0 +1,78 @@
+# Overlay the normal desktop stack; use a new project and an empty --env-file.
+services:
+  config-init:
+    image: infosec-member2-recovery-ui-server:local
+  server:
+    image: infosec-member2-recovery-ui-server:local
+  alice:
+    image: infosec-member2-recovery-ui-client:local
+    ports: !reset []
+    entrypoint: [python, -m, tests.member2_desktop.start_recovery]
+    environment:
+      M2_RECOVERY_UI_FIXTURE: '1'
+      PYTHONFAULTHANDLER: '1'
+      M2_DESKTOP_ORIGINS: http://localhost:16082
+  bob:
+    image: infosec-member2-recovery-ui-client:local
+    ports: !reset []
+    entrypoint: [python, -m, tests.member2_desktop.start_recovery]
+    environment:
+      M2_RECOVERY_UI_FIXTURE: '1'
+      PYTHONFAULTHANDLER: '1'
+      M2_DESKTOP_ORIGINS: http://localhost:16083
+  carol:
+    image: infosec-member2-recovery-ui-client:local
+    build:
+      context: .
+      dockerfile: client/Dockerfile.member2
+    init: true
+    stop_grace_period: 20s
+    entrypoint: [python, -m, tests.member2_desktop.start_recovery]
+    environment:
+      CHAT_CLIENT_REST_URL: https://server:8000
+      CHAT_CLIENT_WS_URL: wss://server:8000/ws
+      CHAT_CLIENT_DATA_DIR: /data/client
+      CHAT_CLIENT_SERVER_ID: ${M2_DESKTOP_SERVER_ID:-infosec-member2-desktop}
+      CHAT_CLIENT_DESKTOP_TLS: '1'
+      SSL_CERT_FILE: /run/desktop-tls-public/server.crt
+      M2_RECOVERY_UI_FIXTURE: '1'
+      PYTHONFAULTHANDLER: '1'
+      M2_DESKTOP_ORIGINS: http://localhost:16084
+    volumes:
+      - carol-data:/data/client
+      - desktop-tls-public:/run/desktop-tls-public:ro
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6080/vnc.html',timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    depends_on:
+      server:
+        condition: service_healthy
+  recovery-browser:
+    image: infosec-member2-recovery-ui-browser:local
+    profiles: [check]
+    build:
+      context: .
+      dockerfile: client/Dockerfile.member2-browser-test
+    init: true
+    shm_size: 1gb
+    environment:
+      M2_RECOVERY_UI_FIXTURE: '1'
+    volumes:
+      - alice-data:/observations/alice:ro
+      - bob-data:/observations/bob:ro
+      - carol-data:/observations/carol:ro
+    entrypoint: [python, -m, tests.member2_desktop.recovery_flow]
+    depends_on:
+      alice:
+        condition: service_healthy
+      bob:
+        condition: service_healthy
+      carol:
+        condition: service_healthy
+volumes:
+  carol-data:
+networks:
+  default:
+    internal: true

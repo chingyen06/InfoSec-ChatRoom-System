@@ -1,0 +1,12 @@
+# Disposable TLS login/device matrix. No host ports or existing application volumes.
+services:
+  relay:
+    image: infosec-member2-login-isolation-server:local
+    environment:
+      JWT_EXPIRE_MINUTES: "5"
+  acceptance:
+    image: infosec-member2-login-isolation-client:local
+    environment:
+      M2_LOGIN_ISOLATION_TLS_FIXTURE: "1"
+    entrypoint: ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-vv", "-s", "--tb=short", "tests/member2_backend/login_isolation_live.py"]
+    command: []

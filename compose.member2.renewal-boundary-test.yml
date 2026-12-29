@@ -1,0 +1,16 @@
+# Overlay tests/device/compose.recovery.yml; use a fresh disposable project per case.
+# Legal Server settings shorten only fixture deadlines; no clock or provider replacement.
+services:
+  relay:
+    image: infosec-member2-renewal-boundary-server:local
+    environment:
+      JWT_EXPIRE_MINUTES: "1"
+      LOGIN_MAX_MINUTES: ${M2_RENEWAL_LOGIN_MAX_MINUTES:-720}
+  acceptance:
+    image: infosec-member2-renewal-boundary-client:local
+    environment:
+      M2_RENEWAL_BOUNDARY_FIXTURE: "1"
+      M2_RENEWAL_CASE: ${M2_RENEWAL_CASE:?Choose no-renewal, refresh-denied or max-lifetime}
+      M2_RENEWAL_LOGIN_MAX_MINUTES: ${M2_RENEWAL_LOGIN_MAX_MINUTES:-720}
+    entrypoint: ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-vv", "-s", "--tb=short", "tests/member2_backend/renewal_boundaries.py"]
+    command: []
