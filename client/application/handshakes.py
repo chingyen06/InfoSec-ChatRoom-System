@@ -18,6 +18,7 @@ from client.application.auth import StaleOperationError
 from client.application.context import ApplicationContractError, LoginContext
 from client.application.directory import PeerDeviceStatus
 from client.application.events import FrameReceived
+from client.application.frame_senders import STRANGERS, current_sender, frame_sender
 from client.application.handshake_events import HandshakeFailure, HandshakeIssue
 from client.application.identity import DeviceIdentity
 from client.application.messaging_events import EncryptedFramePrepared, HandshakeProgress, PlaintextReceived, RemoteNotice
@@ -48,7 +49,8 @@ class _DeferredEvents:
 
 class HandshakeService:
     def __init__(self, context: LoginContext, identity: DeviceIdentity, *, directory, transport,
-                 security_provider=None, is_current, event_sink, handshake_timeout=30, send_timeout=10, trust_ttl=60):
+                 security_provider=None, is_current, event_sink, handshake_timeout=30, send_timeout=10, trust_ttl=60,
+                 ignores=lambda sender: False, forgive=lambda sender: None):
         if (type(context) is not LoginContext or context.device_id is None or type(identity) is not DeviceIdentity
                 or (identity.scope, identity.device_id) != (context.scope, context.device_id)
                 or not callable(is_current) or any(type(value) not in (int, float) or not math.isfinite(value)
@@ -56,7 +58,7 @@ class HandshakeService:
             raise ApplicationContractError("Handshake coordination requires an existing bound identity and bounded timeouts")
         self._login, self._identity = context, identity
         self._directory, self._transport, self._security = directory, transport, security_provider
-        self._guard, self._sink = is_current, event_sink
+        self._guard, self._sink, self._ignores, self._forgive = is_current, event_sink, ignores, forgive
         self._timeout, self._send_timeout = handshake_timeout, send_timeout
         self._keys = TrustedKeyCache(context.stamp, is_current=is_current, ttl=trust_ttl)
         self._renewals = {}
@@ -316,6 +318,7 @@ class HandshakeService:
             await self._invalidate_peer(candidate.user_id, device_id)
         self._check_peer(candidate.user_id, device_id)
         self._keys.install(candidate, approved)
+        self._forgive((candidate.user_id, device_id))
         binding = candidate.user_id, device_id
         previous_task = self._renewals.get(binding)
         if previous_task is not None:
@@ -406,6 +409,46 @@ class HandshakeService:
         self._publish(event)
         return event
 
+    def _budget(self, frame):
+        """Whose rejection budget this frame uses: a trusted device has its own."""
+        sender = frame_sender(self.context, frame.raw_frame)
+        if sender is None or self._keys.resolve_key(self.context.scope, *sender) is not None:
+            return sender
+        return STRANGERS
+
+    async def _route(self, frame):
+        router = self._message_router
+        if router is not None:
+            handled = await router(frame)
+            self._check()
+            if type(handled) is not bool:
+                raise ApplicationContractError("Message router must return a routing decision")
+            if handled:
+                return
+        handler = self._incoming_handler
+        if handler is not None:
+            handled = await handler(frame)
+            self._check()
+            if type(handled) is not bool:
+                raise ApplicationContractError("Incoming handler must return a routing decision")
+            if handled:
+                return
+        async with self._order:
+            self._check()
+            if type(frame) is not FrameReceived or frame.context != self.context:
+                raise StaleOperationError()
+            try:
+                event = await self._bridge.receive_frame(frame)
+                await self._handle(event)
+            except MessagingBridgeError as error:
+                if error.kind != "protocol":
+                    raise
+                self._issue(HandshakeFailure.RESOURCE_LIMIT if error.reason == "resource_limit"
+                            else HandshakeFailure.PROTOCOL_FAILED)
+            except HandshakeError as error:
+                if error.reason != HandshakeFailure.SEND_FAILED:
+                    self._issue(error.reason)
+
     async def _receive_loop(self):
         try:
             while True:
@@ -413,37 +456,14 @@ class HandshakeService:
                 self._check()
                 if type(frame) is not FrameReceived or frame.context != self.context:
                     raise StaleOperationError()
-                router = self._message_router
-                if router is not None:
-                    handled = await router(frame)
-                    self._check()
-                    if type(handled) is not bool:
-                        raise ApplicationContractError("Message router must return a routing decision")
-                    if handled:
-                        continue
-                handler = self._incoming_handler
-                if handler is not None:
-                    handled = await handler(frame)
-                    self._check()
-                    if type(handled) is not bool:
-                        raise ApplicationContractError("Incoming handler must return a routing decision")
-                    if handled:
-                        continue
-                async with self._order:
-                    self._check()
-                    if type(frame) is not FrameReceived or frame.context != self.context:
-                        raise StaleOperationError()
-                    try:
-                        event = await self._bridge.receive_frame(frame)
-                        await self._handle(event)
-                    except MessagingBridgeError as error:
-                        if error.kind != "protocol":
-                            raise
-                        self._issue(HandshakeFailure.RESOURCE_LIMIT if error.reason == "resource_limit"
-                                    else HandshakeFailure.PROTOCOL_FAILED)
-                    except HandshakeError as error:
-                        if error.reason != HandshakeFailure.SEND_FAILED:
-                            self._issue(error.reason)
+                sender = self._budget(frame)
+                if self._ignores(sender):
+                    continue
+                token = current_sender.set(sender)
+                try:
+                    await self._route(frame)
+                finally:
+                    current_sender.reset(token)
         except (asyncio.CancelledError, StaleOperationError):
             pass
         except Exception:

@@ -18,6 +18,7 @@ from client.application.context import ApplicationContractError, ContextStamp
 from client.application.diagnostic_events import DiagnosticKind, DiagnosticSummary, MAX_DIAGNOSTIC_COUNT
 from client.application.echo_events import EchoOutcome
 from client.application.events import ConnectionChanged, ConnectionState, FailureCode, OperationFailed
+from client.application.frame_senders import STRANGERS, current_sender
 from client.application.handshake_events import HandshakeFailure, HandshakeIssue
 from client.application.handshakes import HandshakeService
 from client.application.identity import DeviceIdentity
@@ -82,6 +83,13 @@ def _diagnostic(event):
     return None
 
 
+def _local_fault(event):
+    """This client's own storage failed; the peer whose frame was open is not to blame."""
+    return event.status in (EchoStatus.STORAGE_FAILED, ReceiveStatus.PENDING_SAVE_FAILED, ReceiveStatus.STATE_SAVE_FAILED,
+                            ReceiveStatus.BUFFER_FULL, ReceiveStatus.DELIVERY_UNCERTAIN
+                            ) if isinstance(event, (EchoOutcome, ReceiveOutcome)) else False
+
+
 class ContentStatus(StrEnum):
     ARCHIVED_RECEIVED = "archived_received"
     ARCHIVED_SENT = "archived_sent"
@@ -134,10 +142,19 @@ class _Run:
     diagnostic_seen: set = field(default_factory=set)
     diagnostic_omitted: dict = field(default_factory=dict)
     rejected: int = 0
+    sender_rejections: dict = field(default_factory=dict)
 
     def accepts(self, origin):
         return (self.alive and self.owner._run is self and origin == self.context and self.owner._auth.accepts(origin)
                 and (self.valid_identity is None or self.valid_identity()))
+
+    def ignores(self, sender):
+        """A sender that used up its own budget is dropped before storage and crypto."""
+        return self.sender_rejections.get(sender, 0) >= self.owner._rejection_limit
+
+    def forgive(self, sender):
+        """The user confirmed this device again, so it starts with a fresh budget."""
+        self.sender_rejections.pop(sender, None)
 
     def publish(self, event):
         if not self.accepts(event.context):
@@ -181,7 +198,14 @@ class _Run:
         diagnostic = _diagnostic(event)
         if diagnostic is not None:
             kind, rejected, fold = diagnostic
-            if rejected:
+            sender = current_sender.get()
+            if sender != STRANGERS and _local_fault(event):
+                sender = None
+            if rejected and sender is not None:
+                # One peer may lose its own delivery, never everybody's connection.
+                self.sender_rejections[sender] = self.sender_rejections.get(sender, 0) + 1
+                fold = fold or sender == STRANGERS
+            elif rejected:
                 self.rejected += 1
                 if self.rejected >= owner._rejection_limit:
                     owner._retire(LifecycleStatus.OVERLOADED)
@@ -356,7 +380,8 @@ class MessagingLifecycle:
                     return self.view
                 transport = self._transport_factory(settings, event_sink=run)
                 run.handshake = HandshakeService(login, identity, directory=self._directory, transport=transport,
-                                                 security_provider=self._security, is_current=run.accepts, event_sink=run)
+                                                 security_provider=self._security, is_current=run.accepts, event_sink=run,
+                                                 ignores=run.ignores, forgive=run.forgive)
                 run.outbox = OutboxService(run.context, OutboxRepository(self._database, login.scope, self._stop_root), run.handshake,
                                           is_current=run.accepts, event_sink=run, archive=self._archive,
                                           delivery_guard=lambda context, user, device, replay=False: (
