@@ -13,6 +13,9 @@ results. Operations passed to run() must return data rather than mutate UI state
 from __future__ import annotations
 
 import asyncio
+import math
+import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -20,9 +23,9 @@ from typing import Any, Generic, Protocol, TypeVar
 from urllib.parse import quote
 
 from client.application.context import ApplicationContractError, ContextStamp, LoginContext
-from client.config import ClientSettings
+from client.config import ClientSettings, validate_transport_urls
 from client.domain.context import AccountScope, normalize_uuid
-from client.transport.http_client import HttpClient, HttpResponseError
+from client.transport.http_client import HttpClient, HttpClientError, HttpResponseError
 
 T = TypeVar("T")
 
@@ -114,6 +117,12 @@ def _token(payload: object) -> str:
     return token
 
 
+def _lifetime(payload: dict) -> int | None:
+    """Seconds the token lasts, or None when the server does not extend logins."""
+    value = payload.get("expires_in")
+    return value if type(value) is int and 0 < value <= 31 * 86400 else None
+
+
 class AuthService:
     """Own login state and background work; call all methods on one event loop.
 
@@ -121,9 +130,17 @@ class AuthService:
     supply an offline factory. logout/set_server invalidate state synchronously.
     Credentials are never persisted; passwords are used only by authentication
     requests. In-flight workers may retain their inputs until they finish.
+
+    Any work for the login, including the chat window's polling, also extends it
+    in the background once half of the token lifetime has passed. The server decides whether it may continue;
+    login_id and all bound work stay valid because only the token is replaced.
     """
 
-    def __init__(self, settings: ClientSettings, *, client_factory: Callable[[ClientSettings], RestClient] = HttpClient):
+    REFRESH_RETRY = 30
+
+    def __init__(self, settings: ClientSettings, *, client_factory: Callable[[ClientSettings], RestClient] = HttpClient,
+                 clock: Callable[[], float] = time.monotonic):
+        validate_transport_urls(settings.rest_url, settings.ws_url)
         self._settings = settings
         self._factory = client_factory
         self._client = client_factory(settings)
@@ -132,6 +149,29 @@ class AuthService:
         self._state = AuthState.SIGNED_OUT
         self._jobs: set[asyncio.Task] = set()
         self._invalidation_listeners = set()
+        self._clock = clock
+        self._expires_at = self._refresh_at = self._refreshing = None
+        self._auth_backoff = OrderedDict()
+
+    def _check_auth_backoff(self, server):
+        deadline = self._auth_backoff.get(server, 0)
+        remaining = max(0, math.ceil(deadline - self._clock()))
+        if remaining:
+            raise HttpResponseError(429, None, (), retry_after=remaining)
+        self._auth_backoff.pop(server, None)
+
+    async def _auth_request(self, client, server, path, username, password):
+        self._check_auth_backoff(server)
+        try:
+            return await client.request("POST", path, json_body={"username": username, "password": password})
+        except HttpResponseError as error:
+            if error.status_code == 429 and error.retry_after is not None:
+                deadline = self._clock() + error.retry_after
+                self._auth_backoff[server] = max(deadline, self._auth_backoff.get(server, 0))
+                self._auth_backoff.move_to_end(server)
+                while len(self._auth_backoff) > 16:
+                    self._auth_backoff.popitem(last=False)
+            raise
 
     def subscribe_invalidation(self, listener):
         """A synchronous local lifecycle hook; must only retire/schedule work."""
@@ -179,6 +219,7 @@ class AuthService:
     def _invalidate(self, state: AuthState) -> None:
         self._generation += 1
         self._session = None
+        self._expires_at = self._refresh_at = None
         self._state = state
         for task in tuple(self._jobs):
             task.cancel()
@@ -188,6 +229,7 @@ class AuthService:
         self._invalidate(AuthState.SIGNED_OUT)
 
     def set_server(self, settings: ClientSettings) -> None:
+        validate_transport_urls(settings.rest_url, settings.ws_url)
         self.logout()
         client = self._factory(settings)
         self._settings, self._client = settings, client
@@ -223,10 +265,12 @@ class AuthService:
     async def register(self, username: str, password: str) -> UserProfile:
         """Register only; success does not log in or replace an existing login."""
         _credentials(username, password)
+        server = self._settings.rest_url
+        self._check_auth_backoff(server)
         generation, client = self._generation, self._client
 
         async def operation():
-            payload = await client.request("POST", "/register", json_body={"username": username, "password": password})
+            payload = await self._auth_request(client, server, "/register", username, password)
             self._check_generation(generation)
             return _user(payload, username)
 
@@ -235,29 +279,74 @@ class AuthService:
     async def login(self, username: str, password: str) -> AuthSession:
         """A new attempt immediately invalidates every previous login and job."""
         _credentials(username, password)
+        self._check_auth_backoff(self._settings.rest_url)
         self._invalidate(AuthState.SIGNING_IN)
         generation, client, server = self._generation, self._client, self._settings.rest_url
 
         async def operation():
-            payload = await client.request("POST", "/login", json_body={"username": username, "password": password})
+            payload = await self._auth_request(client, server, "/login", username, password)
             self._check_generation(generation)
             token = _token(payload)
             profile = await client.request("GET", "/users/" + quote(username, safe=""), token=token)
             self._check_generation(generation)
             user = _user(profile, username)
-            return AuthSession(LoginContext(AccountScope(server, user.id), token), user)
+            return AuthSession(LoginContext(AccountScope(server, user.id), token), user), _lifetime(payload)
 
+        started = self._clock()
         try:
-            session = await self._execute(operation(), generation)
+            session, lifetime = await self._execute(operation(), generation)
         except BaseException:
             if generation == self._generation:
                 self._invalidate(AuthState.SIGNED_OUT)
             raise
         self._session, self._state = session, AuthState.SIGNED_IN
+        self._schedule_refresh(started, lifetime)
         return session
+
+    def _schedule_refresh(self, started: float, lifetime: int | None) -> None:
+        expires_at = None if lifetime is None else started + lifetime
+        # An unchanged expiry means the login reached the server's total limit.
+        extended = expires_at is not None and (self._expires_at is None or expires_at > self._expires_at + 1)
+        self._refresh_at = started + lifetime / 2 if extended else None
+        self._expires_at = expires_at
+
+    def _refresh_if_due(self) -> None:
+        if (self._session is None or self._refreshing is not None or self._refresh_at is None
+                or self._clock() < self._refresh_at):
+            return
+        # Callers keep using the current token, which is still valid.
+        task = self._refreshing = asyncio.create_task(self._refresh(self._session.context, self._client))
+        self._jobs.add(task)
+        task.add_done_callback(self._refreshed)
+
+    def _refreshed(self, task: asyncio.Task) -> None:
+        self._refreshing = None
+        self._finished(task)
+
+    async def _refresh(self, context: LoginContext, client: RestClient) -> None:
+        started = self._clock()
+        self._refresh_at = started + self.REFRESH_RETRY
+        try:
+            payload = await client.request("POST", "/login/refresh", token=context.access_token)
+            token = _token(payload)
+        except HttpResponseError as error:
+            session = self._session
+            if (error.status_code == 429 and error.retry_after is not None and session is not None
+                    and session.context.login_id == context.login_id):
+                self._refresh_at = max(self._refresh_at or 0, self._clock() + error.retry_after)
+            return
+        except (HttpClientError, AuthProtocolError):
+            # Ordinary requests report an ended login; this one only tries again.
+            return
+        session = self._session
+        if session is None or session.context.login_id != context.login_id:
+            return
+        self._session = AuthSession(replace(session.context, access_token=token), session.user)
+        self._schedule_refresh(started, _lifetime(payload))
 
     async def run(self, operation: Callable[[LoginContext], Awaitable[T]]) -> AuthenticatedResult[T]:
         """Run work for the active login; discard results/errors after a switch."""
+        self._refresh_if_due()
         session = self._session
         if session is None:
             raise AuthenticationRequired()

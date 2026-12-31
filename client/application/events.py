@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from client.application.context import ApplicationContractError, ContextStamp
+from client.application.diagnostic_events import DiagnosticSummary
 from client.application.messaging_events import MessagingEvent
 from client.application.handshake_events import HandshakeIssue
 from client.application.echo_events import EchoOutcome
@@ -88,4 +89,4 @@ class OperationFailed:
             raise ApplicationContractError("Failure code must be a FailureCode")
 
 
-ApplicationEvent = ConnectionChanged | FrameReceived | MessageStored | OperationFailed | MessagingEvent | HandshakeIssue | EchoOutcome | ReceiveOutcome
+ApplicationEvent = ConnectionChanged | FrameReceived | MessageStored | OperationFailed | MessagingEvent | HandshakeIssue | EchoOutcome | ReceiveOutcome | DiagnosticSummary

@@ -1,14 +1,16 @@
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.concurrency import run_in_threadpool
 
-from app.auth import AuthService, get_auth_service, get_current_user
+from app.auth import AuthService, get_auth_service, get_current_claims, get_current_user
 from app.connections import manager
 from app.devices import DeviceService, get_device_service
 from app.models import User
 from app.recovery_transfers import RecoveryNotifier
 from app.schemas import DeviceOut, DevicePublicOut, DeviceRegister
+from app.security import TokenClaims
 
 router = APIRouter(tags=["devices"])
 
@@ -80,9 +82,11 @@ def get_device(
 async def revoke_device(
     device_id: uuid.UUID,
     user: User = Depends(get_current_user),
+    claims: TokenClaims = Depends(get_current_claims),
     service: DeviceService = Depends(get_device_service),
 ):
-    result = await run_in_threadpool(service.revoke, user, device_id)
+    result = await run_in_threadpool(service.revoke, user, device_id, claims.session_id)
     await RecoveryNotifier(manager).notify(result.closed_transfers)
-    await manager.close_device(result.device.id)
+    # 先標記 4403 的裝置連線，其餘以同一登入開啟的連線以 4401 關閉
+    await asyncio.gather(manager.close_device(result.device.id), manager.close_logins(result.ended_logins))
     return result.device

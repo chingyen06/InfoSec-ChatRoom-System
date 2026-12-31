@@ -24,6 +24,7 @@ from client.config import ClientSettings
 from client.crypto.key_manager import generate_ed25519_keypair, serialize_public_key
 from client.protocol.messaging_adapter import MessagingAdapter
 from client.storage.database import LocalDatabase
+from client.transport.http_client import HttpResponseError, HttpTransportError
 from client.transport.websocket_backend import WebSocketFailure
 from client.transport.websocket_client import WebSocketTransport
 from tests.client.test_auth import FakeRestClient, default_handler
@@ -185,6 +186,137 @@ class HandshakeServiceTests(unittest.IsolatedAsyncioTestCase):
         self.a._timeout = .15
         self.wires[0].peer = None
         return (await self.a.start_handshake("bob", PEER_DEVICE)).session.session_id
+
+    async def test_idle_trust_renews_until_peer_disappears(self):
+        for service in self.services:
+            service._keys._ttl = .4
+        sid = await self.established()
+        await self.until(lambda: all(len(provider.approvals) >= 4 for provider in self.security))
+        prepared = await self.a.prepare_message(
+            session_id=sid, peer_user_id=BOB, peer_device_id=PEER_DEVICE, plaintext=b"after renewal")
+        await self.a.send_prepared(prepared)
+        await self.until(lambda: any(isinstance(event, PlaintextReceived) for event in self.sinks[1].events))
+        self.devices["bob"] = []
+        await self.until(lambda: self.issues(0, HandshakeFailure.TRUST_CHANGED))
+        self.assertIsNone(self.a._keys.resolve_key(self.a.context.scope, BOB, PEER_DEVICE))
+
+    def outage(self, index, *errors, repeat=False):
+        """Fail this client's next directory reads, or all with the last error on repeat. Return the raised errors."""
+        client, pending, raised, answer = self.clients[index], list(errors), [], self.clients[index].handler
+
+        async def handler(method, path, kwargs):
+            if pending:
+                raised.append(pending[0] if repeat and len(pending) == 1 else pending.pop(0))
+                raise raised[-1]
+            return await answer(method, path, kwargs)
+        client.handler = handler
+        return raised
+
+    async def test_temporary_directory_failure_retries_within_the_lease(self):
+        self.a._keys._ttl = 1
+        sid = await self.established()
+        raised = self.outage(0, HttpTransportError("timeout"), HttpTransportError("network"),
+                             HttpResponseError(503, None, ()), HttpResponseError(429, None, ()))
+        approvals = len(self.security[0].approvals)
+        await self.until(lambda: len(self.security[0].approvals) > approvals + 1)
+        self.assertEqual(len(raised), 4)
+        self.assertEqual([item.session_id for item in self.a.session_snapshots()], [sid])
+        prepared = await self.a.prepare_message(
+            session_id=sid, peer_user_id=BOB, peer_device_id=PEER_DEVICE, plaintext=b"after outage")
+        await self.a.send_prepared(prepared)
+        await self.until(lambda: any(isinstance(event, PlaintextReceived) for event in self.sinks[1].events))
+        self.assertFalse(self.issues(0, HandshakeFailure.TRUST_CHANGED) + self.issues(0, HandshakeFailure.TRUST_UNCONFIRMED))
+
+    async def test_outage_never_extends_the_lease_and_reports_unconfirmed(self):
+        self.a._keys._ttl = .4
+        await self.established()
+        deadline = self.a._keys._entries[(BOB, PEER_DEVICE)][1]
+        raised = self.outage(0, HttpTransportError("timeout"), repeat=True)
+        await self.until(lambda: raised)
+        self.assertEqual(self.a._keys._entries[(BOB, PEER_DEVICE)][1], deadline)
+        self.assertTrue(self.a.session_snapshots())
+        await self.until(lambda: self.issues(0, HandshakeFailure.TRUST_UNCONFIRMED))
+        self.assertGreaterEqual(time.monotonic(), deadline)
+        self.assertEqual(self.a.session_snapshots(), ())
+        self.assertFalse(self.issues(0, HandshakeFailure.TRUST_CHANGED))
+        self.assertFalse(self.a._renewals)
+
+    async def test_definite_answers_end_the_session_without_waiting_for_the_lease(self):
+        async def removed():
+            self.devices["bob"] = []
+
+        async def denied():
+            self.security[0].denied = True
+
+        async def failed():
+            self.security[0].failed = True
+
+        async def nothing():
+            pass
+
+        async def negotiate():
+            with self.assertRaises(HandshakeError):
+                await self.a.start_handshake("bob", PEER_DEVICE)
+
+        # Noticed by the next retry, or first by a new handshake during the outage.
+        for change, noticed in ((removed, nothing), (denied, nothing), (failed, nothing),
+                                (removed, negotiate), (denied, negotiate), (failed, negotiate)):
+            with self.subTest(change=change.__name__, noticed=noticed.__name__):
+                devices = list(self.devices["bob"])
+                self.a._keys._ttl = 2
+                await self.established()
+                for sink in self.sinks:
+                    sink.events.clear()
+                raised = self.outage(0, HttpTransportError("timeout"))
+                await self.until(lambda: raised)
+                deadline = self.a._keys._entries[(BOB, PEER_DEVICE)][1]
+                await change()
+                await noticed()
+                await self.until(lambda: self.issues(0, HandshakeFailure.TRUST_CHANGED))
+                self.assertLess(time.monotonic(), deadline)
+                self.assertFalse(self.issues(0, HandshakeFailure.TRUST_UNCONFIRMED))
+                self.devices["bob"] = devices
+                self.security[0].denied = self.security[0].failed = False
+                for sink in self.sinks:
+                    sink.events.clear()
+
+    async def test_answer_after_the_lease_is_refused_and_told_apart_from_a_change(self):
+        for changed, reason in ((False, HandshakeFailure.TRUST_UNCONFIRMED), (True, HandshakeFailure.TRUST_CHANGED)):
+            with self.subTest(changed=changed):
+                devices = list(self.devices["bob"])
+                self.a._keys._ttl = .6
+                await self.established()
+                for sink in self.sinks:
+                    sink.events.clear()
+                deadline = self.a._keys._entries[(BOB, PEER_DEVICE)][1]
+                client, answer = self.clients[0], self.clients[0].handler
+
+                async def slow(method, path, kwargs):
+                    await asyncio.sleep(max(0, deadline - time.monotonic()) + .05)
+                    return await answer(method, path, kwargs)
+                client.handler = slow
+                if changed:
+                    self.devices["bob"] = []
+                await self.until(lambda: any(self.issues(0, item) for item in (
+                    HandshakeFailure.TRUST_CHANGED, HandshakeFailure.TRUST_UNCONFIRMED)))
+                self.assertTrue(self.issues(0, reason))
+                self.assertEqual(self.a.session_snapshots(), ())
+                client.handler, self.devices["bob"] = answer, devices
+                for sink in self.sinks:
+                    sink.events.clear()
+
+    async def test_cancel_inflight_renewal_cannot_restore_invalidated_peer(self):
+        self.a._keys._ttl = .5
+        await self.established()
+        security = self.security[0]
+        security.started.clear()
+        security.delayed = True
+        await asyncio.wait_for(security.started.wait(), 2)
+        await self.a.invalidate_peer(BOB, PEER_DEVICE)
+        security.release.set()
+        await asyncio.sleep(0)
+        self.assertIsNone(self.a._keys.resolve_key(self.a.context.scope, BOB, PEER_DEVICE))
+        self.assertFalse(self.a._renewals)
 
     async def test_real_handshake_and_encrypted_exchange_use_only_approved_cache_keys(self):
         sid = await self.established()

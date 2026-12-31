@@ -1,0 +1,10 @@
+# Overlay tests/device/compose.recovery.yml with a fresh disposable project name.
+# The relay's existing JWT setting is shortened only here; trust leases stay 60s.
+services:
+  relay:
+    environment:
+      JWT_EXPIRE_MINUTES: "1"
+  acceptance:
+    environment:
+      M2_RENEWAL_TLS_FIXTURE: "1"
+    entrypoint: ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-s", "--tb=short", "tests/member2_backend/renewal_flow.py"]

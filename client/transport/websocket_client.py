@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from client.application.context import ApplicationContractError, LoginContext
 from client.application.events import ConnectionChanged, ConnectionState, FailureCode, OperationFailed, FrameReceived
+from client.config import validate_transport_urls
 from client.domain.context import AccountScope
 from client.transport.websocket_backend import WebSocketFailure, connect_websocket
 
@@ -71,7 +72,7 @@ class WebSocketTransport:
 
     def _failure(self, run, failure):
         return WebSocketFailure(failure.kind, context=run.context.stamp, close_code=failure.close_code,
-                                http_status=failure.http_status, retryable=failure.retryable)
+                                http_status=failure.http_status, retryable=failure.retryable, retry_after=failure.retry_after)
 
     def _state(self, run, state):
         if run.state != state:
@@ -94,6 +95,7 @@ class WebSocketTransport:
     def _url(self, context):
         if type(context) is not LoginContext:
             raise ApplicationContractError("WebSocket requires a LoginContext")
+        validate_transport_urls(self._settings.rest_url, self._settings.ws_url)
         if AccountScope(self._settings.rest_url, context.scope.account_id) != context.scope:
             raise ApplicationContractError("WebSocket settings must match the login server")
         parts, rest = urlsplit(self._settings.ws_url), urlsplit(self._settings.rest_url)
@@ -210,9 +212,10 @@ class WebSocketTransport:
                     run.failure = failure
                     break
                 if retries >= len(self._delays):
-                    run.failure = WebSocketFailure("retries_exhausted", close_code=failure.close_code, http_status=failure.http_status)
+                    run.failure = WebSocketFailure("retries_exhausted", close_code=failure.close_code,
+                                                   http_status=failure.http_status, retry_after=failure.retry_after)
                     break
-                await asyncio.sleep(self._delays[retries])
+                await asyncio.sleep(max(self._delays[retries], failure.retry_after or 0))
                 retries += 1
         finally:
             run.ended.set()

@@ -30,11 +30,15 @@ try {
         'stop'    { & docker @m230Args stop }
         'restart' { & docker @m230Args restart alice bob }
         'status'  { & docker @m230Args ps -a }
-        'logs'    { & docker @m230Args logs --tail 100 alice bob server }
+        'logs'    { & docker @m230Args logs --tail 100 config-init alice bob server }
         'down'    { & docker @m230Args down }
         'reset'   { & docker @m230Args down --volumes }
     }
     $m230Result = $LASTEXITCODE
+    if ($m230Result -ne 0 -and $Action -in @('up', 'start', 'restart')) {
+        Write-Warning 'Desktop startup failed. Showing TLS initialization and application logs; all data volumes are preserved.'
+        & docker @m230Args logs --tail 40 config-init alice bob server
+    }
     if ($m230Result -eq 0 -and $Action -eq 'restart') {
         $m230ReadyDeadline = [DateTime]::UtcNow.AddSeconds(60)
         do {
@@ -54,6 +58,8 @@ try {
         Write-Host "Alice: http://localhost:$AlicePort/vnc.html?autoconnect=true&resize=scale"
         Write-Host "Bob:   http://localhost:$BobPort/vnc.html?autoconnect=true&resize=scale"
         Write-Host 'Register your own accounts. No default chat credentials.'
+        Write-Host 'Backend: https://server:8000 (trusted local desktop certificate).'
+        Write-Host 'Legacy HTTP device keys, trust and history remain in their old scope; no automatic migration.'
     }
 } finally {
     [Environment]::SetEnvironmentVariable('M2_ALICE_PORT', $m230OldAlice, 'Process')

@@ -31,7 +31,7 @@ class RevocationDialog:
         ttk.Label(frame, textvariable=self.binding, wraplength=680).grid(row=0, column=0, sticky="w", pady=8)
         text = ("本機撤銷會永久停用此裝置金鑰、關閉連線及 Session，禁止舊 Outbox 重送。"
                 "不會撤銷同帳號其他裝置，也不會刪除既有密文。" if target is None else
-                "撤銷僅適用此本機裝置對指定 user／device 的信任；會關閉目前連線與 Session，禁止對該裝置傳送及重送。"
+                "撤銷僅適用此本機裝置對指定 user／device 的信任；只關閉該裝置的 Session，禁止對該裝置傳送及重送。"
                 "此操作不會向伺服器刪除對方裝置。")
         ttk.Label(frame, text=text + "\n確認後會保存禁止通訊；關閉視窗不會取消已接受的撤銷。", wraplength=680).grid(row=1, column=0, sticky="w", pady=8)
         self.secret = tk.StringVar()
@@ -107,7 +107,10 @@ class RevocationDialog:
             self.result.set("解鎖密語格式不正確或過長；撤銷尚未開始。")
             return
         self.confirmed.set(False)
-        self.parent._clear_chat()
+        if self.target is None:
+            self.parent._clear_chat()
+        else:
+            self.parent._prevent_peer_chat(*self.target)
         self.result.set("正在停止通訊並保存撤銷；結果不明時仍保持禁止，請重新查核。")
         if self.target is None:
             server = self.server.get()
@@ -152,7 +155,10 @@ class RevocationDialog:
                 self.result.set(f"禁止通訊紀錄：{'已保存' if value.accepted else '尚未接受'}\n"
                     f"信任儲存：{'已永久撤銷' if value.trust else '尚未完成'}；版本：{value.revision or '需重新查核'}")
             if self.operation == "revoke":
-                self.parent._clear_chat()
+                if self.target is None:
+                    self.parent._clear_chat()
+                else:
+                    self.parent._prevent_peer_chat(*self.target)
                 self.parent.refresh_devices()
                 self.parent.refresh_trust_states()
         self.controls()

@@ -135,6 +135,7 @@ from .handshake_orchestrator import (
 )
 
 from .frame_dispatcher import (
+    ErrorReference,
     FrameDispatcher,
     TransportNotice,
     UnverifiedMessage,
@@ -263,6 +264,7 @@ __all__ = [
     "SenderEcho",
 
     "FrameDispatcher",
+    "ErrorReference",
     "TransportNotice",
     "UnverifiedMessage",
     "TrustedKeyResolver",

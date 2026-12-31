@@ -1,6 +1,6 @@
 # API 規格
 
-Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 JSON，ID 為 UUID，時間為 ISO 8601（UTC）。互動式文件位於 `/docs`。
+Base URL：`http://localhost:${SERVER_PORT}`（預設 8000），遠端連線使用 `https://<主機>:${HTTPS_PORT}`（預設 8443）。資料格式為 JSON，ID 為 UUID，時間為 ISO 8601（UTC）。互動式文件位於 `/docs`。
 
 ## 認證
 
@@ -8,14 +8,57 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 
 錯誤回應格式：`{"detail": "<訊息>"}`。請求格式不符時回 422。
 
+token 在下列情況立即失效，REST 回 401，WebSocket 以 `4401` 拒絕，需重新登入：
+
+- 曾以該 token 完成裝置認證的任一裝置被撤銷。
+- 帳號撤銷任一裝置時，該 token 尚未完成過裝置認證。執行撤銷的 token 除外。
+
+token 失效時，以同一次登入開啟的其他 WebSocket 連線一併以 `4401` 關閉，包含以其他裝置認證的連線；被撤銷裝置的連線為 `4403`。撤銷前以該登入新增的裝置仍為 `active`，需另外撤銷。
+
+**延長登入**
+
+token 有效 60 分鐘（`JWT_EXPIRE_MINUTES`）。使用中的 Client 以 `POST /login/refresh` 取得新 token，聊天不因到期中斷：
+
+- 必須有以同一次登入完成裝置認證的 WebSocket 連線，否則回 403。裝置離線後，僅持有 token 者無法延長；裝置連線期間，持有同一次登入 token 者仍可延長，因此 token 外洩時應撤銷裝置。
+- 新 token 屬於同一次登入（`jti` 不變），撤銷裝置時一併失效；舊 token 在原期限前仍有效。
+- 從輸入密碼起算最長 720 分鐘（`LOGIN_MAX_MINUTES`），之後必須重新登入。
+
+`JWT_SECRET` 至少 32 字元且不可為範例值，否則 Server 拒絕啟動。
+
+**登入到期**
+
+登入到期且未延長時，REST 回 401，以該登入開啟的 WebSocket 連線以 `4401` 關閉。延長登入後，既有連線沿用新的期限。
+
+## 請求頻率
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `LOGIN_ATTEMPTS_PER_MINUTE` | 10 | 同一來源 IP 對同一帳號每分鐘的登入次數，成功與失敗都計入 |
+| `AUTH_REQUESTS_PER_MINUTE` | 60 | 同一來源 IP 每分鐘的登入與註冊合計次數 |
+| `WS_FRAMES_PER_SECOND` | 20 | 同一裝置所有 WebSocket 連線合計的平均處理速率 |
+| `WS_FRAME_BURST` | 200 | 同一裝置可瞬間連續送出的 frame 數 |
+
+- 登入與註冊超過上限時回 429，並附 `Retry-After` 秒數。經 Docker 發布的 Port，Server 看到的來源可能都是同一個 Docker 閘道，此時所有使用者共用來源上限。
+- WebSocket 超過上限時，Server 延後讀取，不丟棄 frame，也不回錯誤。積壓過多而無法在 20 秒內回應心跳時，連線以 `1011` 關閉；依預設值約為一次送出 600 個 frame。
+- 計數存在單一 Server 行程的記憶體，重啟後歸零。
+
+## 傳輸安全
+
+未加密的 HTTP／WS 只接受 `Host` 為 `HTTP_ALLOWED_HOSTS` 所列名稱的請求（預設 `localhost,127.0.0.1,::1,server`，`server` 為 Compose 內部名稱）。其他主機以 HTTP 請求時回 403 `HTTPS required`，WebSocket 握手以 403 拒絕。
+
+`Host` 可由送出請求的一方偽造，因此未加密的 Port 只能綁定 `127.0.0.1`，不可對外發布；`docker-compose.yml` 已如此設定。
+
+此檢查在 Server 收到請求後才進行，無法保護已經送出的密碼；Client 對遠端主機必須直接使用 HTTPS／WSS。
+
 ## REST 端點
 
 | Method | Path | 認證 | 成功 | 失敗 |
 |---|---|---|---|---|
 | GET | `/health` | 否 | 200 | |
 | GET | `/health/db` | 否 | 200 | 503 資料庫無法連線 |
-| POST | `/register` | 否 | 201 `UserOut` | 409 帳號已存在 |
-| POST | `/login` | 否 | 200 `TokenResponse` | 401 帳號或密碼錯誤 |
+| POST | `/register` | 否 | 201 `UserOut` | 409 帳號已存在、429 嘗試次數過多 |
+| POST | `/login` | 否 | 200 `TokenResponse` | 401 帳號或密碼錯誤、429 嘗試次數過多 |
+| POST | `/login/refresh` | 需要，且裝置連線中 | 200 `TokenResponse` | 401 token 無效、403 沒有已認證的裝置連線 |
 | GET | `/users/{username}` | 是 | 200 `UserOut` | 401 token 無效、404 查無使用者 |
 | POST | `/devices` | 是 | 201 `DeviceOut` | 409 公鑰已註冊、422 公鑰格式錯誤 |
 | GET | `/devices` | 是 | 200 `DeviceOut[]`（自己的裝置，含已撤銷） | 401 |
@@ -40,8 +83,10 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 `TokenResponse`
 
 ```json
-{ "access_token": "<jwt>", "token_type": "bearer" }
+{ "access_token": "<jwt>", "token_type": "bearer", "expires_in": 3600 }
 ```
+
+`expires_in` 為 token 剩餘秒數。
 
 `UserOut`
 
@@ -58,7 +103,7 @@ Base URL：`http://localhost:${SERVER_PORT}`（預設 8000）。資料格式為 
 `DevicePublicOut`（公鑰查詢）：`id`、`user_id`、`name`、`x25519_public_key`、`ed25519_public_key`。
 `DeviceOut` 另含 `status`（`active` / `revoked`）、`created_at`、`revoked_at`、`last_seen_at`。
 
-Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須由 Client 以可信管道比對。撤銷後的裝置不能連線 WebSocket、不能收發訊息，既有連線以 close code `4403` 關閉；其公鑰仍可由 `GET /devices/{id}` 查詢，供驗證舊簽章。
+Server 只儲存公鑰並檢查格式，不計算也不背書指紋；指紋須由 Client 以可信管道比對。撤銷後的裝置不能連線 WebSocket、不能收發訊息，其登入 token 立即失效，既有連線以 close code `4403` 關閉；其公鑰仍可由 `GET /devices/{id}` 查詢，供驗證舊簽章。
 
 `MessageOut`
 
@@ -172,7 +217,7 @@ POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
 
 `WS /ws?token=<token>[&device_id=<uuid>]`
 
-- token 無效：close code `4401`。
+- token 無效，或連線期間登入到期：close code `4401`。
 - `device_id` 不存在、非本人或已撤銷：close code `4403`。
 - 帶 `device_id` 的連線必須先完成[裝置認證](#裝置認證challenge-response)，認證失敗：close code `4401`。
 - 傳送 `version` 2 訊息與金鑰協商封包必須帶 `device_id`。`sender_id`、`sender_device_id` 一律取自 token 與 `device_id`，Client 不得在 frame 中提供。
@@ -181,7 +226,7 @@ POST 成功回傳 `{"ref": "<grant 原始 bytes 的 SHA-256 hex>"}`。
 ### 解析規則
 
 - 只接受 text frame；binary frame 回 `invalid_message`。
-- JSON 必須為物件；拒絕重複 key、浮點數、`NaN`/`Infinity`，frame 上限 131072 字元。
+- JSON 必須為物件；拒絕重複 key、浮點數、`NaN`/`Infinity`，frame 上限 131072 字元。Docker 映像另將單一 WebSocket 訊息限制為 524288 bytes，超過時以 `1009` 關閉。
 - `v` 必須是整數 `1`；`type` 為 `message` 或 `key_exchange`；所有物件不接受未定義欄位。
 - 整數欄位（`v`、`version`、`sequence`）不接受字串或布林。
 - UUID 必須是小寫、含連字號的正規格式；`session_id` 必須是 UUIDv4。
@@ -274,19 +319,19 @@ Server 送出錯誤 frame 後關閉連線。回應刻意不區分「Challenge �
 | code | close code | 原因 |
 |---|---|---|
 | `auth_required` | 4401 | 認證完成前送出 `auth_proof` 以外的 frame |
-| `auth_failed` | 4401 | Challenge 不存在、已使用、綁定不符，或簽章無效 |
+| `auth_failed` | 4401 | Challenge 不存在、已使用、綁定不符，簽章無效，或登入已失效 |
 | `challenge_expired` | 4401 | Challenge 已過期，或 Client 在期限加 5 秒寬限內沒有回應 |
 | `invalid_message` | 4401 | `auth_proof` 格式不符（含多餘欄位、簽章長度不符） |
 | `device_revoked` | 4403 | 裝置在認證期間已被撤銷 |
 
 **撤銷**
 
-撤銷裝置時（`DELETE /devices/{id}`）：該裝置所有尚未使用的 Challenge 在同一個交易內失效；已認證與尚未認證的連線都以 close code `4403` 關閉；之後無法取得新的 Challenge。
+撤銷裝置時（`DELETE /devices/{id}`）：該裝置所有尚未使用的 Challenge 在同一個交易內失效；已認證與尚未認證的連線都以 close code `4403` 關閉；之後無法取得新的 Challenge；該裝置的登入 token 立即失效（見[認證](#認證)）。
 
 **實作備註**
 
 - 不需要新的 REST 端點：Challenge 綁定 WebSocket 的 `connection_id`，只能在連線內完成。
-- Challenge 狀態存在資料表 `device_challenges`（見 [DATABASE.md](DATABASE.md)），不需要 migration，過期資料在每次發放新 Challenge 時清除。連線是否已認證只存在 Server 記憶體（`ConnectionManager`），連線結束即消失，沒有額外的 Server Session 儲存。
+- Challenge 狀態存在資料表 `device_challenges`（見 [DATABASE.md](DATABASE.md)），不需要 migration，過期資料在每次發放新 Challenge 時清除。連線是否已認證只存在 Server 記憶體（`ConnectionManager`），連線結束即消失。通過認證的裝置會記錄在該次登入（`login_session_devices`），供撤銷時使 token 失效。
 - 以上欄位與簽署規格是 Member 1 提出的實作，Canonical JSON、Domain Separation 標籤與 Base64 規則需與 Member 3 確認；Client 串接（Member 2）依本節實作。
 
 ### 加密訊息（`type: message`）
@@ -403,6 +448,17 @@ Client 傳送：
 { "v": 1, "type": "error", "code": "invalid_message", "detail": "invalid message" }
 ```
 
+`version` 2 訊息通過格式檢查後被拒絕或處理失敗時，另附 `ref`，內容取自該訊息：
+
+```json
+{ "v": 1, "type": "error", "code": "device_revoked", "detail": "recipient device revoked",
+  "ref": { "recipient_device_id": "<uuid>", "session_id": "<uuidv4>", "sequence": 1 } }
+```
+
+- `invalid_message`、`version` 1 訊息、金鑰協商與備份移轉的錯誤不含 `ref`。
+- `ref` 未經簽章，只能用來顯示哪一筆訊息失敗，不可作為信任或送達的依據。
+- 不支援 `ref` 的舊版 Client 會將此 frame 視為格式錯誤，Client 與 Server 須一起更新。
+
 | code | 原因 |
 |---|---|
 | `invalid_message` | JSON、欄位、型別、Base64、UUID、版本或長度範圍不符 |
@@ -432,6 +488,7 @@ Server 一律把 `ciphertext`、`nonce`、`signature` 與金鑰協商 `payload` 
 |---|---|
 | users | 帳號與 argon2id 密碼雜湊 |
 | devices | 使用者裝置與兩把公鑰、狀態 |
+| login_sessions、login_session_devices | 登入紀錄與通過認證的裝置，用於使 token 失效 |
 | messages | 加密訊息的密文信封 |
 | device_challenges | 裝置認證的一次性 Challenge 與使用狀態 |
 | recovery_transfers | 備份移轉的授權狀態與密文 |

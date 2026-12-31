@@ -30,7 +30,7 @@ from tests.client.test_messaging_bridge_protocol import relay
 from tests.client.test_schema_v2 import DEVICE, PEER_DEVICE, SERVER
 
 
-class ChatUiTests(unittest.TestCase):
+class ChatUiFixture:
     def setUp(self):
         import tkinter as tk
         try:
@@ -112,6 +112,7 @@ class ChatUiTests(unittest.TestCase):
         self.pump(lambda: bool(w.outbox_tree.get_children()))
         return w.outbox_tree.get_children()[0]
 
+class ChatUiTests(ChatUiFixture, unittest.TestCase):
     def test_pasted_chinese_enables_send_and_enter_does_not_send_during_text_input(self):
         self.ready()
         field = self.window.message_input

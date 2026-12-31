@@ -22,6 +22,16 @@ EXCEPTIONS = types.SimpleNamespace(ConnectionClosed=Closed, InvalidStatus=Invali
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plaintext_remote_connector_rejects_before_loading_network_library(self):
+        with patch.dict(sys.modules, {"websockets": None}):
+            for url in ("ws://server:8000/ws?token=private", "ws://192.168.1.20/ws?token=private",
+                        "ws://localhost.example.test/ws?token=private"):
+                with self.subTest(url=url), self.assertRaises(WebSocketFailure) as caught:
+                    await connect_websocket(url, open_timeout=1, close_timeout=1)
+                self.assertEqual(caught.exception.kind, "insecure_transport")
+                self.assertFalse(caught.exception.retryable)
+                self.assertNotIn("private", str(caught.exception) + repr(caught.exception))
+
     async def test_missing_dependency_has_an_actionable_safe_error(self):
         with patch.dict(sys.modules, {"websockets": None}):
             with self.assertRaises(WebSocketFailure) as caught:

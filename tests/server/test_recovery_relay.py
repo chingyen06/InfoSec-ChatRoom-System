@@ -178,16 +178,16 @@ def test_logins_never_share_a_token(client, make_account):
     assert len(tokens) == 3
 
 
-def test_connection_manager_forgets_tokens():
+def test_connection_manager_forgets_logins():
     manager, socket = ConnectionManager(), object()
-    user, device = uuid.uuid4(), uuid.uuid4()
-    manager.add_pending(user, socket, device, "token")
-    assert manager.authenticated_device(user, "token") is None
+    user, device, login = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    manager.add_pending(user, socket, device, login)
+    assert manager.authenticated_device(user, login) is None
     manager.authenticate(user, socket)
-    assert manager.authenticated_device(user, "token") == device
-    assert manager.authenticated_device(uuid.uuid4(), "token") is None
+    assert manager.authenticated_device(user, login) == device
+    assert manager.authenticated_device(uuid.uuid4(), login) is None
     manager.remove(user, socket)
-    assert manager.authenticated_device(user, "token") is None and not manager._tokens
+    assert manager.authenticated_device(user, login) is None and not manager._logins
 
 
 def test_identical_replay_is_idempotent(devices, uploaded):
@@ -243,7 +243,7 @@ def test_device_revocation_closes_transfer_and_notifies_both(devices, uploaded, 
     assert_notice(devices.target_ws, "recovery_revoked", uploaded.grant_id)
     row = stored(uploaded.grant_id)
     assert (row.status, row.snapshot) == ("revoked", None)
-    assert revoked.get(uploaded.grant_id).status_code == 403
+    assert revoked.get(uploaded.grant_id).status_code == 401
     if role == "source":
         assert devices.target.get(uploaded.grant_id).status_code == 410
     else:

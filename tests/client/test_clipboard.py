@@ -97,3 +97,36 @@ class ClipboardTests(unittest.TestCase):
         self.press(field, 'v')
         self.assertEqual(field.get(), 'keep')
         self.assertTrue(self.notices)
+
+    def test_vnc_click_restores_x11_focus_after_modal_window_is_destroyed(self):
+        if self.root.tk.call('tk', 'windowingsystem') != 'x11':
+            self.skipTest('X11 window-manager-free desktop regression')
+        import ctypes as c
+        x11 = c.CDLL('libX11.so.6')
+        x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [c.c_char_p], c.c_void_p
+        x11.XSetInputFocus.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_ulong]
+        x11.XSync.argtypes = [c.c_void_p, c.c_int]
+        x11.XCloseDisplay.argtypes = [c.c_void_p]
+        display = x11.XOpenDisplay(None)
+        self.assertTrue(display)
+        self.addCleanup(x11.XCloseDisplay, display)
+        for kind in (tk.Entry, tk.Text, ttk.Treeview):
+            with self.subTest(widget=kind.__name__):
+                previous = tk.Toplevel(self.root)
+                previous.focus_force()
+                self.root.update()
+                previous.destroy()
+                dialog = tk.Toplevel(self.root)
+                self.addCleanup(lambda window=dialog: window.destroy() if window.winfo_exists() else None)
+                field = kind(dialog)
+                field.pack()
+                self.root.update()
+                # Closing a modal without a window manager leaves X focus at
+                # PointerRoot (0x1), exactly as observed in the real noVNC UI.
+                x11.XSetInputFocus(display, 1, 1, 0)
+                x11.XSync(display, 0)
+                self.root.update()
+                field.event_generate('<Button-1>', x=4, y=4)
+                self.root.update()
+                self.assertIs(self.root.focus_get(), field)
+                dialog.destroy()

@@ -5,6 +5,8 @@ from pathlib import Path
 import secrets
 import stat
 
+from client.container.desktop_tls import DesktopTLSError, initialize
+
 
 ROOT = Path("/run/desktop-config")
 
@@ -26,6 +28,10 @@ def main():
                 handle.write(secrets.token_urlsafe(48))
                 handle.flush()
                 os.fsync(handle.fileno())
+    try:
+        initialize()
+    except (DesktopTLSError, OSError):
+        raise SystemExit("Desktop TLS initialization failed; preserve the TLS volumes and inspect their certificates") from None
 
 
 if __name__ == "__main__":

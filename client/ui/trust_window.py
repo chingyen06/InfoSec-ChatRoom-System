@@ -6,14 +6,14 @@ from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
 from client.application.auth import AuthenticatedResult
-from client.application.trust import TrustInspection, TrustStatus
+from client.application.trust import NEEDS_NAME, TrustInspection, TrustStatus
 from client.device.trust import Fingerprints
 
 STATE_LABELS = {
     "local": "本機身分", "trusted": "已手動信任", "unverified": "尚未信任", "key_changed": "公鑰已變更",
     "blocked": "已封鎖", "revoked": "已撤銷信任", "locked": "尚未解鎖／初始化",
     "first_use": "信任尚未設定", "unavailable": "信任無法使用", "not_configured": "待驗證",
-    "revocation_pending": "信任撤銷待完成",
+    "revocation_pending": "信任撤銷待完成", NEEDS_NAME: "需重新確認（公鑰未變更）",
 }
 STORE_LABELS = {
     TrustStatus.NOT_CONFIGURED: "正式信任管理尚未設定。",
@@ -219,7 +219,8 @@ class TrustDialog:
                 if value.stopped:
                     self.parent._clear_chat()
                 if self.view.status is TrustStatus.READY:
-                    self.result.set(f"{STATE_LABELS[row.state]}。核准只適用此本機裝置及選定對方裝置；需重新連線協商。")
+                    reason = "先前的核准沒有記錄對方帳號名稱，請重新核對指紋後核准。" if row.state == NEEDS_NAME else ""
+                    self.result.set(f"{STATE_LABELS[row.state]}。{reason}核准只適用此本機裝置及選定對方裝置；需重新連線協商。")
                 self.parent.refresh_trust_states()
             elif self.target and self.view.status in (TrustStatus.FIRST_USE, TrustStatus.READY, TrustStatus.UNAVAILABLE):
                 username, device_id = self.target

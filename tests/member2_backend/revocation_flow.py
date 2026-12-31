@@ -85,15 +85,24 @@ async def confirmed_exercise(endpoint, server_id, root):
             before = repository.get(local_id, a[3].device_id)
             queued = asyncio.create_task(a[0].retry_message(local_id))
             await asyncio.sleep(0)
-            revoked = (await a[0].revoke_peer_trust(preview.ticket, confirmed=True, origin=a[3])).value
+            runtime_id = a[0]._messaging.view.runtime_id
+            bundle = a[0]._device_integrations._bundle
+            revoking = asyncio.create_task(a[0].revoke_peer_trust(preview.ticket, confirmed=True, origin=a[3]))
+            while a[0]._revocation_policy.allowed(a[3], b[2], b[3].device_id):
+                await asyncio.sleep(.001)
+            assert not revoking.done()
+            socket.release.set()
+            revoked = (await revoking).value
             results = await asyncio.gather(sending, queued, return_exceptions=True)
             assert revoked.accepted and revoked.trust
-            assert all(isinstance(result, BaseException) for result in results)
-            assert socket.closed and socket.messages_written == 0
-            assert a[0]._device_integrations._bundle is None
+            assert results[0].value.value.status.value == "result_unknown"
+            assert isinstance(results[1], ApplicationContractError)
+            assert not socket.closed and socket.messages_written == 1
+            assert a[0]._device_integrations._bundle is bundle
+            assert a[0]._messaging.view.runtime_id == runtime_id
             after = repository.get(local_id, a[3].device_id)
             assert (before.frame_json, before.session_id, before.sequence) == (after.frame_json, after.session_id, after.sequence)
-            assert after.state.value in ("sending", "unknown")
+            assert after.state.value in ("sending", "unknown", "stored")
             assert (await a[0].start_messaging()).status is LifecycleStatus.CONNECTED
             try:
                 await a[0].retry_message(local_id)
@@ -107,9 +116,9 @@ async def confirmed_exercise(endpoint, server_id, root):
             other_id = registration.value["id"]
             local = (await a[0].revoke_local_device(a[3].device_id, confirmed=True, server=True, origin=a[3])).value
             assert local.accepted and local.keys and local.metadata and local.server == "confirmed"
-            devices = (await a[0]._auth.request("GET", "/devices")).value
-            assert next(item for item in devices if item["id"] == other_id)["status"] == "active"
-            assert next(item for item in devices if item["id"] == a[3].device_id)["status"] == "revoked"
+            # The revoked device's own login ends with it, so the peer reads the directory.
+            devices = (await b[0]._auth.request("GET", "/users/" + a[1] + "/devices")).value
+            assert [item["id"] for item in devices] == [other_id]
             assert (await b[0].messaging_view()).status is LifecycleStatus.CONNECTED
 
 
@@ -136,7 +145,7 @@ async def hint_exercise(endpoint, server_id, root):
         assert app._device_integrations._bundle is None
 
 
-def test_confirmed_peer_revocation_cancels_inflight_and_queued_sends_then_exact_local_revocation(tmp_path):
+def test_confirmed_peer_revocation_drains_inflight_blocks_queued_and_preserves_runtime(tmp_path):
     run_backend(tmp_path, confirmed_exercise)
 
 

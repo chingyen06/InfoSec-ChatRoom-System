@@ -1,0 +1,16 @@
+# Test-only fault boundary around the unchanged Server; no published host ports.
+services:
+  relay:
+    image: infosec-member2-network-server:local
+    environment:
+      JWT_EXPIRE_MINUTES: "1"
+      M2_NETWORK_TLS_FIXTURE: "1"
+      M2_NETWORK_CONTROL: disposable-network-control-only
+    entrypoint: ["python", "-m", "tests.member2_backend.network_tls"]
+  acceptance:
+    image: infosec-member2-network-client:local
+    environment:
+      M2_NETWORK_TLS_FIXTURE: "1"
+      M2_NETWORK_CONTROL: disposable-network-control-only
+    entrypoint: ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-vv", "-s", "--tb=short", "tests/member2_backend/network_live.py"]
+    command: []

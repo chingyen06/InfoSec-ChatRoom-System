@@ -4,8 +4,10 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from client.application.handshake_events import HandshakeFailure
+from client.application.diagnostic_events import DiagnosticKind
 from client.application.lifecycle import LifecycleStatus
 from client.application.messaging_events import HandshakeProgress, PlaintextReceived
+from client.application.outbox_events import OutboxNotice
 from client.domain.receiving import ReceiveStatus
 
 LIFECYCLE_LABELS = {
@@ -21,14 +23,23 @@ LIFECYCLE_LABELS = {
     LifecycleStatus.DEVICE_AUTHENTICATION_FAILED: "裝置認證失敗，未開放聊天；請確認身分與伺服器設定。",
     LifecycleStatus.DEVICE_AUTHENTICATION_TIMEOUT: "裝置認證逾時，連線已停止；請重新確認後再連線。",
     LifecycleStatus.DEVICE_UNAVAILABLE: "裝置回報不可用；已停止連線，請重新查核，尚未確認本機永久撤銷。",
+    LifecycleStatus.OVERLOADED: "接收異常或待處理事件過多，連線已停止；請確認後重新連線並協商。",
+}
+DIAGNOSTIC_LABELS = {
+    DiagnosticKind.RESOURCE_LIMIT: "安全資源上限",
+    DiagnosticKind.PROTOCOL: "協定拒絕", DiagnosticKind.RECEIVE: "接收異常",
+    DiagnosticKind.ECHO: "回聲拒絕", DiagnosticKind.PEER_UNAVAILABLE: "對方不可用提示",
+    DiagnosticKind.REMOTE_ERROR: "遠端錯誤提示", DiagnosticKind.REMOTE_ACK: "握手傳輸提示",
 }
 HANDSHAKE_LABELS = {
+    HandshakeFailure.RESOURCE_LIMIT: "安全資源已達上限；保留既有會話。請手動處理閒置會話，必要時停止並重新連線。",
     HandshakeFailure.UNTRUSTED: "裝置信任尚未確認，已停止協商。",
     HandshakeFailure.KEY_MISMATCH: "裝置公鑰不符，已停止協商。",
     HandshakeFailure.PEER_UNAVAILABLE: "對方裝置可能離線；此提示不代表已撤銷。",
     HandshakeFailure.TIMEOUT: "安全會話協商逾時，請重新協商。",
     HandshakeFailure.SEND_FAILED: "封包送出結果不明，原會話已停止使用。",
     HandshakeFailure.TRUST_CHANGED: "裝置信任已改變，請重新確認。",
+    HandshakeFailure.TRUST_UNCONFIRMED: "無法連上伺服器確認對方裝置，安全會話已停止；請確認網路後重新協商。",
     HandshakeFailure.PROTOCOL_FAILED: "安全驗證失敗，訊息未交付。",
 }
 TRANSPORT_ERROR_LABELS = {
@@ -76,6 +87,7 @@ class UiChatReply:
     notice: object = None
     context: object = None
     runtime_id: str | None = None
+    selection_epoch: int | None = None
 
 
 class ChatState:
@@ -87,7 +99,10 @@ class ChatState:
         self.sessions = {}
         self.receive_status = OrderedDict()
         self.outbox = {}
+        self.send_notices = OrderedDict()
         self.text = OrderedDict()
+        self.text_peers = {}
+        self.denied_peers, self.denied_sessions = set(), set()
 
     def bind(self, runtime_id):
         changed = self.runtime_id != runtime_id
@@ -95,21 +110,61 @@ class ChatState:
             self.reset(runtime_id)
         return changed
 
-    def remember(self, identifier, text):
+    def remember(self, identifier, text, *, peer=None):
         self.text.pop(identifier, None)
+        self.text_peers.pop(identifier, None)
+        if peer in self.denied_peers:
+            return
         cost = len(text.encode("utf-8", errors="replace"))
         if cost > 2 * 1024 * 1024:
             return
         while self.text and (len(self.text) >= 64 or sum(len(value.encode("utf-8", errors="replace"))
                                                       for value in self.text.values()) + cost > 2 * 1024 * 1024):
-            self.text.popitem(last=False)
+            oldest, _ = self.text.popitem(last=False)
+            self.text_peers.pop(oldest, None)
         self.text[identifier] = text
+        if peer is not None:
+            self.text_peers[identifier] = peer
+
+    def forget_peer(self, user, device):
+        peer = user, device
+        self.denied_peers.add(peer)
+        for identifier, notice in tuple(self.send_notices.items()):
+            if (notice.peer_id, notice.recipient_device_id) == peer:
+                self.send_notices.pop(identifier, None)
+        for sid, item in tuple(self.sessions.items()):
+            if (item.peer_user_id, item.peer_device_id) == peer:
+                self.denied_sessions.add(sid)
+                self.sessions.pop(sid, None)
+        for identifier, target in tuple(self.text_peers.items()):
+            if target == peer:
+                self.text.pop(identifier, None)
+                self.text_peers.pop(identifier, None)
 
     def apply(self, event):
+        if isinstance(event, OutboxNotice):
+            if self._notice_current(event):
+                self.send_notices[event.local_id] = event
+                while len(self.send_notices) > 64:
+                    self.send_notices.popitem(last=False)
         if isinstance(event, HandshakeProgress):
-            self.sessions[event.session.session_id] = event.session
+            if (event.session.peer_user_id, event.session.peer_device_id) not in self.denied_peers:
+                self.sessions[event.session.session_id] = event.session
         if isinstance(event, PlaintextReceived):
-            self.remember(event.unsigned_server_id, event.plaintext.decode("utf-8", errors="replace"))
+            self.remember(event.unsigned_server_id, event.plaintext.decode("utf-8", errors="replace"),
+                          peer=(event.header.sender_id, event.header.sender_device_id))
+
+    def _notice_current(self, notice):
+        row = self.outbox.get(notice.local_id)
+        return (row is not None and (notice.peer_id, notice.recipient_device_id) not in self.denied_peers
+                and row.state in ("sending", "unknown")
+                and (row.peer_id, row.recipient_device_id, row.session_id, row.attempts)
+                == (notice.peer_id, notice.recipient_device_id, notice.session_id, notice.attempt_count))
+
+    def prune_notices(self):
+        for identifier, notice in tuple(self.send_notices.items()):
+            if not self._notice_current(notice):
+                self.send_notices.pop(identifier, None)
 
     def receive(self, message_id, status):
         if message_id is not None:

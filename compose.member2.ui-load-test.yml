@@ -1,0 +1,51 @@
+# Isolated real noVNC gate. Run with a fresh -p name and an empty --env-file.
+services:
+  config-init:
+    image: infosec-member2-ui-load-server:local
+  server:
+    image: infosec-member2-ui-load-server:local
+    environment:
+      M2_UI_LOAD_FIXTURE: '1'
+    entrypoint: [python, -m, tests.member2_desktop.load_server]
+    volumes:
+      - ./tests:/app/tests:ro
+  alice:
+    image: infosec-member2-ui-load-client:local
+    ports: !reset []
+    entrypoint: [python, -m, tests.member2_desktop.start_load]
+    environment:
+      M2_UI_LOAD_FIXTURE: '1'
+      PYTHONFAULTHANDLER: '1'
+      M2_DESKTOP_ORIGINS: http://localhost:16082
+  bob:
+    image: infosec-member2-ui-load-client:local
+    ports: !reset []
+    entrypoint: [python, -m, tests.member2_desktop.start_load]
+    environment:
+      M2_UI_LOAD_FIXTURE: '1'
+      PYTHONFAULTHANDLER: '1'
+      M2_DESKTOP_ORIGINS: http://localhost:16083
+  browser-check:
+    image: infosec-member2-ui-load-browser:local
+    profiles: [check]
+    build:
+      context: .
+      dockerfile: client/Dockerfile.member2-browser-test
+    init: true
+    shm_size: 1gb
+    environment:
+      M2_UI_LOAD_FIXTURE: '1'
+      SSL_CERT_FILE: /run/desktop-tls-public/server.crt
+    volumes:
+      - alice-data:/observations/alice:ro
+      - bob-data:/observations/bob:ro
+      - desktop-tls-public:/run/desktop-tls-public:ro
+    entrypoint: [python, -m, tests.member2_desktop.load_flow]
+    depends_on:
+      alice:
+        condition: service_healthy
+      bob:
+        condition: service_healthy
+networks:
+  default:
+    internal: true

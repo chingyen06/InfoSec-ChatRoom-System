@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
@@ -8,17 +9,21 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from app.auth import get_current_user, token_service
+from app.auth import authenticate_token, get_current_user, token_service
+from app.config import settings
 from app.connection_auth import DeviceAuthenticator
-from app.connections import WS_DEVICE_REVOKED, manager
+from app.connections import WS_DEVICE_REVOKED, WS_UNAUTHORIZED, manager
 from app.database import database
 from app.devices import DeviceService
 from app.frames import error_frame, ws_frame
 from app.key_exchange import KeyExchangeRelay, RelayTarget, handshake_registry
+from app.login_expiry import LoginExpiryWatcher
 from app.messages import MessageService, SaveResult
 from app.models import User
+from app.rate_limit import FramePacer
 from app.routing import ServiceError
 from app.schemas import (
+    PROTOCOL_VERSION,
     KeyExchangeSend,
     MessageOut,
     MessageSend,
@@ -28,8 +33,7 @@ from app.validation import strict_json_loads
 
 router = APIRouter(tags=["messages"])
 logger = logging.getLogger(__name__)
-
-WS_UNAUTHORIZED = 4401
+frame_pacer = FramePacer(settings.ws_frames_per_second, settings.ws_frame_burst)
 
 
 @router.get(
@@ -61,6 +65,13 @@ def _parse_frame(raw_text: str) -> MessageSend | KeyExchangeSend:
     if frame.type == "key_exchange":
         return KeyExchangeSend.model_validate(frame.data)
     return MessageSend.model_validate(frame.data)
+
+
+def _error_reference(body: MessageSend | KeyExchangeSend) -> dict | None:
+    """讓 Client 對應到被拒絕的加密訊息；其他 frame 沒有 `sequence`，不提供。"""
+    if not isinstance(body, MessageSend) or body.version < PROTOCOL_VERSION:
+        return None
+    return body.model_dump(mode="json", include={"recipient_device_id", "session_id", "sequence"})
 
 
 def _is_active_device(user_id: uuid.UUID, device_id: uuid.UUID) -> bool:
@@ -106,8 +117,12 @@ class ConnectionHandler:
         """讀取 frame 直到任一端關閉連線。"""
         while self._websocket.application_state == WebSocketState.CONNECTED:
             event = await self._websocket.receive()
-            if event["type"] == "websocket.disconnect":
-                return
+            if event["type"] == "websocket.disconnect" or self._websocket.application_state != WebSocketState.CONNECTED:
+                return  # 等待期間連線已被撤銷流程關閉時，不再處理剛收到的 frame
+            if delay := frame_pacer.reserve((self._user_id, self._device_id)):
+                await asyncio.sleep(delay)
+                if self._websocket.application_state != WebSocketState.CONNECTED:
+                    return
             await self.handle(event.get("text"))
 
     async def handle(self, raw_text: str | None) -> None:
@@ -125,13 +140,15 @@ class ConnectionHandler:
             else:
                 await self._deliver_message(body)
         except ServiceError as error:
-            await self._websocket.send_json(error_frame(error.code, error.detail))
+            await self._websocket.send_json(error_frame(error.code, error.detail, _error_reference(body)))
         except WebSocketDisconnect:
             raise
         except Exception as error:
             # 例外訊息可能含封包內容，只記錄型別
             logger.error("frame handling failed: %s", type(error).__name__)
-            await self._websocket.send_json(error_frame("server_error", "temporary server error, retry later"))
+            await self._websocket.send_json(
+                error_frame("server_error", "temporary server error, retry later", _error_reference(body))
+            )
 
     async def _deliver_message(self, body: MessageSend) -> None:
         stored = await run_in_threadpool(_store_message, self._user_id, self._device_id, body)
@@ -171,25 +188,31 @@ class ConnectionHandler:
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = "", device_id: uuid.UUID | None = None):
-    user_id = token_service.decode(token)
-    if not user_id:
+    claims = token_service.decode(token)
+    if not claims:
         await websocket.close(code=WS_UNAUTHORIZED)
         return
+    user_id = claims.user_id
     if device_id is not None and not await run_in_threadpool(_is_active_device, user_id, device_id):
         await websocket.close(code=WS_DEVICE_REVOKED)
+        return
+    if not await run_in_threadpool(authenticate_token, token):
+        await websocket.close(code=WS_UNAUTHORIZED)
         return
 
     await websocket.accept()
     handler = ConnectionHandler(websocket, user_id, device_id)
+    expiry = asyncio.create_task(LoginExpiryWatcher(manager, websocket, claims).run())
     try:
         if device_id is None:
-            manager.add(user_id, websocket)  # 沒有裝置身分，送出的 frame 一律被拒絕
+            manager.add(user_id, websocket, login_id=claims.session_id)  # 沒有裝置身分，送出的 frame 一律被拒絕
         else:
-            manager.add_pending(user_id, websocket, device_id, token)
-            if not await DeviceAuthenticator(websocket, user_id, device_id).run():
+            manager.add_pending(user_id, websocket, device_id, claims.session_id)
+            if not await DeviceAuthenticator(websocket, claims, device_id).run():
                 return
         await handler.serve()
     except WebSocketDisconnect:
         pass
     finally:
+        expiry.cancel()
         manager.remove(user_id, websocket)

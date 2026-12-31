@@ -8,6 +8,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from client.application.auth import StaleOperationError
 from client.application.context import LoginContext
@@ -74,6 +75,45 @@ class FakeVerifier:
 
 
 class ReceiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_peer_revocation_during_decrypt_drops_late_plaintext_without_cancellation(self):
+        self.verifier.block = True
+        receiving = asyncio.create_task(self.service.receive(self.frame))
+        await asyncio.wait_for(self.verifier.started.wait(), 2)
+        self.service.prevent_peer(BOB, PEER_DEVICE)
+        draining = asyncio.create_task(self.service.invalidate_peer(BOB, PEER_DEVICE))
+        await asyncio.sleep(0)
+        self.assertFalse(receiving.done())
+        self.assertFalse(draining.done())
+        self.verifier.release.set()
+        self.assertEqual((await receiving).status, ReceiveStatus.IGNORED)
+        await draining
+        self.assertFalse(receiving.cancelled())
+        self.assertEqual(self.plaintext(), [])
+        self.assertEqual(self.service._completions, {})
+        self.assertEqual(self.state().last_error_code, PROCESSING)
+        self.assertEqual((await self.service.receive(self.frame)).status, ReceiveStatus.IGNORED)
+        self.assertEqual(self.verifier.calls, 1)
+
+    async def test_unrelated_revocation_during_decrypt_preserves_verified_delivery(self):
+        self.verifier.block = True
+        receiving = asyncio.create_task(self.service.receive(self.frame))
+        await asyncio.wait_for(self.verifier.started.wait(), 2)
+        self.service.prevent_peer(str(uuid4()), str(uuid4()))
+        self.verifier.release.set()
+        self.assertEqual((await receiving).status, ReceiveStatus.DELIVERED)
+        self.assertEqual(self.plaintext()[0].plaintext, SECRET)
+
+    async def test_peer_revocation_discards_retained_post_crypto_completion(self):
+        with patch.object(ReceiveRepository, "complete", side_effect=LocalDatabaseError("fixture")):
+            self.assertEqual((await self.service.receive(self.frame)).status, ReceiveStatus.STATE_SAVE_FAILED)
+        self.assertTrue(self.service._completions)
+        self.service.prevent_peer(BOB, PEER_DEVICE)
+        self.assertEqual(self.service._completions, {})
+        await self.service.invalidate_peer(BOB, PEER_DEVICE)
+        await self.service.retry_state(self.envelope.id)
+        self.assertEqual(self.plaintext(), [])
+        self.assertEqual(self.verifier.calls, 1)
+
     async def asyncSetUp(self):
         self.loop_errors = []
         asyncio.get_running_loop().set_exception_handler(lambda loop, error: self.loop_errors.append(error))

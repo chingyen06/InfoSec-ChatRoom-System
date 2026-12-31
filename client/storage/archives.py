@@ -4,7 +4,7 @@ from contextlib import closing
 from time import time
 
 from client.device.archive import ArchiveExpired, MAX_RECORD, open_record
-from client.device.archive_keys import ArchiveError, RETENTION
+from client.device.archive_keys import ArchiveError, ArchiveOmitted, RETENTION
 from client.domain.messages import MessageEnvelope
 
 
@@ -27,6 +27,10 @@ def maintain_archives(database, context, *, initialize=False, revoke=False):
                        (context.scope.server_url, context.scope.account_id, context.device_id))
 
 
+class ArchivePeerDenied(ArchiveOmitted):
+    """A local revocation decision covers the peer of this copy."""
+
+
 class ArchiveRepository:
     def __init__(self, database, grant, allowed):
         self.database, self.grant, self.allowed = database, grant, allowed
@@ -37,9 +41,11 @@ class ArchiveRepository:
     def check_peer(self, message, kind):
         fields = message.to_message_out()
         peer = "sender" if kind == "received" else "recipient"
-        if self.allowed(self.grant.context, fields[peer + "_id"], fields[peer + "_device_id"]) is not True:
-            raise ArchiveError("Archive access denied")
+        allowed = self.allowed(self.grant.context, fields[peer + "_id"], fields[peer + "_device_id"]) is True
+        # A denial of this device or login fails here, so it is never mistaken for a denied peer.
         self.grant.check()
+        if not allowed:
+            raise ArchivePeerDenied("Archive access denied")
 
     def _row(self, db, identifier):
         return db.execute("SELECT captured,substr(record,1,?) FROM encrypted_history "
@@ -70,15 +76,13 @@ class ArchiveRepository:
                     return (*result[:3], message)
 
     def export(self, db, message):
+        """Raises ArchiveOmitted when only this copy must be left out."""
         result = self._read(db, message)
         return None if result is None else result[3].decode("ascii")
 
     def import_record(self, db, message, blob, *, dry_run):
-        try:
-            kind, captured, _ = open_record(self.grant, message, blob)
-        except ArchiveExpired:
-            # A valid older backup can still restore the original envelope.
-            return
+        """Raises ArchiveOmitted, before any write, when only this copy must be left out."""
+        kind, captured, _ = open_record(self.grant, message, blob)
         self.check_peer(message, kind)
         previous = self._row(db, message.id)
         if previous is not None:
@@ -97,4 +101,7 @@ class ArchiveRepository:
                              (*self._prefix[:2], message.id)).fetchone()
             if row is None or MessageEnvelope(row[0]) != message:
                 raise ArchiveError("Archive envelope mismatch")
-            self.import_record(db, message, blob, dry_run=False)
+            try:
+                self.import_record(db, message, blob, dry_run=False)
+            except ArchiveExpired:
+                pass

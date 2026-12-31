@@ -26,13 +26,15 @@ from client.application.messaging_events import (
     HandshakeProgress,
     MessageHeader,
     PlaintextReceived,
+    MessageReference,
     RemoteNotice,
     SenderEchoReceived,
     SessionSnapshot,
 )
 from client.domain.context import normalize_uuid
 from client.protocol.errors import (ProtocolError, ReplayRejectedError, MessageAuthenticationError,
-                                    SessionNotFoundError, SessionKeyError, SessionExpiredError, SessionStateError)
+                                    SessionNotFoundError, SessionKeyError, SessionExpiredError, SessionStateError,
+                                    SessionLimitError)
 from client.protocol.frame_dispatcher import TransportNotice
 from client.protocol.handshake_orchestrator import HandshakeAction
 from client.protocol.messaging_adapter import AuthenticatedMessage, SenderEcho
@@ -54,7 +56,7 @@ class AdapterPort(Protocol):
 class MessagingBridgeError(Exception):
     def __init__(self, kind, *, reason=None):
         self.kind = kind
-        self.reason = reason if reason in ("missing_keys", "authentication_failed", "replay_rejected", "invalid") else None
+        self.reason = reason if reason in ("missing_keys", "authentication_failed", "replay_rejected", "invalid", "resource_limit") else None
         super().__init__({"closed": "Messaging bridge is closed", "protocol": "Messaging operation was rejected",
                           "adapter": "Messaging adapter response was invalid", "events": "Messaging event could not be delivered"}[kind])
 
@@ -138,6 +140,9 @@ class MessagingBridge:
             except asyncio.CancelledError:
                 self._retire()
                 raise
+            except SessionLimitError:
+                self._check()
+                raise MessagingBridgeError("protocol", reason="resource_limit") from None
             except ProtocolError as error:
                 self._check()
                 self._emit(OperationFailed(self._context, FailureCode.PROTOCOL_FAILED))
@@ -184,7 +189,9 @@ class MessagingBridge:
                 return HandshakeProgress(self._context, self._snapshot(result.session),
                                          _encode(result.outgoing_frame) if result.outgoing_frame is not None else None)
             if isinstance(result, TransportNotice):
-                return RemoteNotice(self._context, result.kind, result.session_id, result.payload_type, result.code)
+                ref = result.ref and MessageReference(
+                    result.ref.recipient_device_id, result.ref.session_id, result.ref.sequence)
+                return RemoteNotice(self._context, result.kind, result.session_id, result.payload_type, result.code, ref)
             if isinstance(result, SenderEcho):
                 message = result.message
                 header = message.envelope.header

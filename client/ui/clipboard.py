@@ -57,10 +57,14 @@ class DesktopClipboard:
         if isinstance(event.widget, tk.Misc):
             self.attach(event.widget)
 
-    @staticmethod
-    def focus_text(event):
-        if isinstance(event.widget, tk.Text):
-            event.widget.focus_set()
+    def focus_text(self, event):
+        if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry, ttk.Treeview)):
+            if self.use_vnc:
+                # The container has no window manager to restore X input focus
+                # after a modal closes. Reclaim it only on an explicit click.
+                event.widget.focus_force()
+            else:
+                event.widget.focus_set()
 
     @staticmethod
     def select_all(event):

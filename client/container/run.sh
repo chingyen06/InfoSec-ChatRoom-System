@@ -16,6 +16,10 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
+if [[ "$mode" == ui && "${CHAT_CLIENT_DESKTOP_TLS:-0}" == 1 ]]; then
+    python -m client.container.desktop_preflight
+fi
+
 Xvfb "$DISPLAY" -screen 0 1280x900x24 -nolisten tcp -noreset &
 pids+=("$!")
 for attempt in {1..100}; do

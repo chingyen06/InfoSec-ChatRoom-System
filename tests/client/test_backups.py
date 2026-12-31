@@ -11,10 +11,10 @@ from unittest.mock import patch
 from client.application.auth import AuthenticationRequired, StaleOperationError
 from client.application.backups import BackupStatus
 from client.recovery.adapters.aesgcm_cipher import InMemoryDemoKeyProvider
-from client.recovery.models import AccountContext
+from client.recovery.models import AccountContext, BackupConfig
 from client.storage.messages import MessageRepository
 from tests.client.backup_fixtures import backup_application
-from tests.client.test_messages import ALICE, message_out
+from tests.client.test_messages import ALICE, BOB, message_out
 from tests.client.test_schema_v2 import DEVICE, SERVER, SESSION
 
 
@@ -163,6 +163,59 @@ class BackupApplicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StaleOperationError):
             await self.app.preview_restore("history.enc", origin=self.origin)
         self.assertEqual(len(self.files()), 1)
+
+    async def test_unverified_messages_give_way_when_the_backup_is_too_large(self):
+        repository = MessageRepository(self.app._database, self.origin.scope)
+        incoming = {"sender_id": BOB, "recipient_id": ALICE, "session_id": SESSION}
+        verified = str(uuid.uuid4())
+        repository.save_message(message_out(id=verified, **incoming))
+        self.execute("UPDATE message_states SET verification_state='verified' WHERE message_id=?", (verified,))
+        strangers = [str(uuid.uuid4()) for _ in range(3)]
+        for identifier in strangers:
+            repository.save_message(message_out(id=identifier, ciphertext="x" * 9000, **incoming))
+        small = (await self.app.create_backup("all.enc")).value
+        self.assertEqual((small.status, small.total, small.unverified_omitted), (BackupStatus.BACKED_UP, 5, 0))
+        # The first limit is caught before the rows are loaded, the second only after encryption.
+        for limit in (20_000, 40_000):
+            with self.subTest(limit=limit), patch.object(BackupConfig.__init__, "__defaults__", (limit, 100_000)):
+                result = (await self.app.create_backup(f"limit-{limit}.enc")).value
+                self.assertEqual((result.status, result.total, result.unverified_omitted), (BackupStatus.BACKED_UP, 2, 3))
+        # A login of the same account on an unknown device is no more trusted than a stranger.
+        self.execute("DELETE FROM envelopes WHERE message_id IN (?,?,?)", strangers)
+        forged = [str(uuid.uuid4()) for _ in range(3)]
+        for identifier in forged:
+            repository.save_message(message_out(id=identifier, ciphertext="x" * 9000, sender_id=ALICE,
+                                                recipient_id=ALICE, session_id=SESSION))
+        with patch.object(BackupConfig.__init__, "__defaults__", (20_000, 100_000)):
+            result = (await self.app.create_backup("forged.enc")).value
+            self.assertEqual((result.status, result.total, result.unverified_omitted), (BackupStatus.BACKED_UP, 2, 3))
+        with patch.object(BackupConfig.__init__, "__defaults__", (500, 100_000)):
+            self.assertEqual((await self.app.create_backup("tiny.enc")).value.status, BackupStatus.LIMIT_EXCEEDED)
+        self.assertEqual(len(self.files()), 4)
+        self.assertEqual(self.execute("SELECT COUNT(*) FROM envelopes")[0][0], 5)
+
+    async def test_restored_messages_survive_a_flood_but_restored_junk_cannot_block_backups(self):
+        repository = MessageRepository(self.app._database, self.origin.scope)
+        incoming = {"sender_id": BOB, "recipient_id": ALICE, "session_id": SESSION}
+        restored = str(uuid.uuid4())
+        repository.save_message(message_out(id=restored, **incoming))
+        await self.app.create_backup("small.enc")
+        self.execute("DELETE FROM envelopes")
+        token = (await self.app.preview_restore("small.enc")).value.preview_id
+        self.assertEqual(self.execute("SELECT 1 FROM sqlite_master WHERE name='restored_messages'"), [])
+        self.assertEqual((await self.app.restore_backup("small.enc", token)).value.inserted, 2)
+        for _ in range(3):
+            repository.save_message(message_out(id=str(uuid.uuid4()), ciphertext="x" * 9000, **incoming))
+        with patch.object(BackupConfig.__init__, "__defaults__", (20_000, 100_000)):
+            result = (await self.app.create_backup("flood.enc")).value
+            self.assertEqual((result.status, result.total, result.unverified_omitted), (BackupStatus.BACKED_UP, 2, 3))
+        # The junk reaches a large backup, and restoring that backup must not protect it for ever.
+        await self.app.create_backup("junk.enc")
+        token = (await self.app.preview_restore("junk.enc")).value.preview_id
+        await self.app.restore_backup("junk.enc", token)
+        with patch.object(BackupConfig.__init__, "__defaults__", (20_000, 100_000)):
+            result = (await self.app.create_backup("after.enc")).value
+            self.assertEqual((result.status, result.total, result.unverified_omitted), (BackupStatus.BACKED_UP, 1, 4))
 
     async def test_same_device_request_uses_current_bound_device_only(self):
         token = await self.preview_missing()

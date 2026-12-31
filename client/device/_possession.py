@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from client.crypto.key_manager import serialize_public_key
 from client.crypto.serialization import decode_base64, encode_base64
-from client.crypto.signature import verify_signature
+from client.crypto.signature import SIGNATURE_LENGTH, verify_signature
 from client.device.identity import DeviceError, validate_scope
 from client.domain.context import AccountScope, normalize_uuid
 from client.protocol.canonical import canonical_json_bytes, strict_json_loads
@@ -146,7 +146,7 @@ class PendingDeviceProof:
             if self._used:
                 return False
             self._used = True
-        if type(signature) is not bytes or monotonic() >= self._deadline:
+        if type(signature) is not bytes or len(signature) != SIGNATURE_LENGTH or monotonic() >= self._deadline:
             return False
         try:
             if not verify_signature(self._key, self._challenge.signing_input(), signature):

@@ -32,6 +32,8 @@ def _encode(records):
         record = records[peer]
         row = asdict(record)
         del row["scope"]
+        if record.username is None:
+            del row["username"]  # Preserve canonical bytes for legacy records until manual verification.
         row["state"] = record.state.value
         rows.append(row)
     return canonical_json_bytes({"version": 1, "peers": rows})
@@ -123,6 +125,12 @@ class TrustStore:
                 old = records.get(peer)
                 current = old if change is None else change(old)
                 if current and current.state is TrustState.TRUSTED:
+                    if current.username is not None:
+                        for item in records.values():
+                            if item.username is not None and (
+                                (item.username == current.username) != (item.user_id == current.user_id)
+                            ):
+                                raise TrustError("Conflicting username or account binding")
                     if any(item.state is TrustState.REVOKED and _shares_revoked_binding(current, item)
                            for item in records.values()):
                         raise TrustError("Revoked device or key")

@@ -20,7 +20,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from client.config import ClientSettings
+from client.config import ClientSettings, validate_transport_urls
+from client.transport.retry_after import retry_after_seconds, valid_retry_after
 
 
 class HttpRequestError(ValueError):
@@ -55,10 +56,11 @@ class FieldError:
 class HttpResponseError(HttpClientError):
     """HTTP rejection; untrusted detail is excluded from str/repr and logs."""
 
-    def __init__(self, status_code: int, detail: str | None, field_errors: tuple[FieldError, ...]):
+    def __init__(self, status_code: int, detail: str | None, field_errors: tuple[FieldError, ...], *, retry_after=None):
         self.status_code = status_code
         self.detail = detail
         self.field_errors = field_errors
+        self.retry_after = valid_retry_after(retry_after) if status_code == 429 else None
         super().__init__(f"HTTP request failed ({status_code})")
 
 
@@ -96,7 +98,7 @@ def _decode(body: bytes):
     return json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
 
 
-def _response_error(status: int, payload: object) -> HttpResponseError:
+def _response_error(status: int, payload: object, retry_after=None) -> HttpResponseError:
     detail = payload.get("detail") if isinstance(payload, dict) else None
     fields = []
     if status == 422 and isinstance(detail, list):
@@ -111,7 +113,7 @@ def _response_error(status: int, payload: object) -> HttpResponseError:
                 and isinstance(code, str)
             ):
                 fields.append(FieldError(tuple(location), message, code))
-    return HttpResponseError(status, detail if isinstance(detail, str) else None, tuple(fields))
+    return HttpResponseError(status, detail if isinstance(detail, str) else None, tuple(fields), retry_after=retry_after)
 
 
 class HttpClient:
@@ -128,7 +130,7 @@ class HttpClient:
                 raise ValueError
         except (ValueError, OverflowError):
             raise HttpRequestError("HTTP timeout must be a positive finite number") from None
-        self._base_url = settings.rest_url
+        self._base_url, _ = validate_transport_urls(settings.rest_url, settings.ws_url)
         self._timeout = float(timeout)
         self._opener = opener if opener is not None else build_opener(ProxyHandler({}), _NoRedirect())
 
@@ -194,7 +196,7 @@ class HttpClient:
         request = Request(url, data=body, headers=headers, method=method.upper())
         if max_response_bytes is not None and (type(max_response_bytes) is not int or max_response_bytes <= 0):
             raise HttpRequestError("Invalid response limit")
-        status, raw = await asyncio.to_thread(self._perform, request, max_response_bytes)
+        status, raw, retry_after = await asyncio.to_thread(self._perform, request, max_response_bytes)
         try:
             payload = None if status == 204 and not raw else _decode(raw)
         except (ValueError, UnicodeError, RecursionError):
@@ -202,10 +204,10 @@ class HttpClient:
                 raise HttpTransportError("invalid_response") from None
             payload = None
         if not 200 <= status < 300:
-            raise _response_error(status, payload)
+            raise _response_error(status, payload, retry_after)
         return payload
 
-    def _perform(self, request: Request, limit: int | None = None) -> tuple[int, bytes]:
+    def _perform(self, request: Request, limit: int | None = None) -> tuple[int, bytes, int | None]:
         try:
             try:
                 response = self._opener.open(request, timeout=self._timeout)
@@ -215,7 +217,8 @@ class HttpClient:
                 raw = response.read() if limit is None else response.read(limit + 1)
                 if limit is not None and len(raw) > limit:
                     raise HttpTransportError("invalid_response")
-                return response.status, raw
+                retry_after = retry_after_seconds(getattr(response, "headers", None)) if response.status == 429 else None
+                return response.status, raw, retry_after
         except TimeoutError:
             raise HttpTransportError("timeout") from None
         except URLError as error:

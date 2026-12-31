@@ -10,6 +10,7 @@ from app.database import database
 from app.models import Device, DeviceChallenge, User
 from app.recovery_store import ClosedTransfer, RecoveryTransferRepository
 from app.schemas import DeviceRegister
+from app.sessions import LoginSessionService
 
 ACTIVE = "active"
 REVOKED = "revoked"
@@ -19,6 +20,7 @@ REVOKED = "revoked"
 class RevocationResult:
     device: Device
     closed_transfers: list[ClosedTransfer]
+    ended_logins: set[uuid.UUID]
 
 
 class DeviceService:
@@ -64,28 +66,31 @@ class DeviceService:
         device.last_seen_at = datetime.now(timezone.utc)
         self._session.commit()
 
-    def revoke(self, user: User, device_id: uuid.UUID) -> RevocationResult:
+    def revoke(self, user: User, device_id: uuid.UUID, current_session: uuid.UUID) -> RevocationResult:
         device = self.get(device_id)
         if not device:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
         if device.user_id != user.id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "not your device")
+        ended: set[uuid.UUID] = set()
         closed: list[ClosedTransfer] = []
+        logins = LoginSessionService(self._session)
         if device.status != REVOKED:
             transfers = RecoveryTransferRepository(self._session)
             transfers.lock_account(user.id)
             device.status = REVOKED
             device.revoked_at = datetime.now(timezone.utc)
-            # 同一個交易內使未完成的 Challenge 與備份移轉失效。
+            # 同一個交易內使未完成的 Challenge、備份移轉與未綁定裝置的登入失效。
             self._session.execute(
                 update(DeviceChallenge)
                 .where(DeviceChallenge.device_id == device.id, DeviceChallenge.used_at.is_(None))
                 .values(used_at=device.revoked_at)
             )
+            ended = logins.revoke_unbound(user.id, current_session, device.revoked_at)
             closed = transfers.revoke_device(device.id, device.revoked_at)
             self._session.commit()
             self._session.refresh(device)
-        return RevocationResult(device, closed)
+        return RevocationResult(device, closed, ended | logins.bound_to(device.id))
 
 
 def get_device_service(session: Session = Depends(database.get_session)) -> DeviceService:

@@ -9,7 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 from app.database import database
 from app.models import Message
 
-from .conftest import b64, envelope, new_session_id, non_canonical_base64
+from .conftest import b64, envelope, handshake, key_exchange, new_session_id, non_canonical_base64
 
 
 def test_plaintext_between_accounts_without_devices_is_rejected(make_account, client):
@@ -284,3 +284,53 @@ def test_server_failure_returns_error_and_keeps_connection(make_account, monkeyp
             assert error_code(ws, message) == "server_error"
         ws.send_json(message)
         assert ws.receive_json()["type"] == "message"
+
+
+def reference(frame: dict) -> dict:
+    return {name: frame["data"][name] for name in ("recipient_device_id", "session_id", "sequence")}
+
+
+def test_rejected_messages_name_the_message(make_account, client):
+    alice, bob = make_account(), make_account()
+    sender, revoked, active = alice.register_device(), bob.register_device("old"), bob.register_device("new")
+    client.delete(f"/devices/{revoked['id']}", headers=bob.headers)
+    accepted = envelope(bob, active, sequence=2**64 - 1)
+    conflict = envelope(bob, active, sequence=2**64 - 1, session_id=accepted["data"]["session_id"])
+    with alice.ws(sender["id"]) as ws:
+        ws.send_json(accepted)
+        assert ws.receive_json()["type"] == "message"
+        for frame, code in ((envelope(bob, revoked, sequence=7), "device_revoked"), (conflict, "duplicate_sequence")):
+            ws.send_json(frame)
+            error = ws.receive_json()
+            assert (error["code"], error["ref"]) == (code, reference(frame))
+
+
+def test_server_failure_names_the_message(make_account, monkeypatch):
+    alice, bob = make_account(), make_account()
+    sender, recipient = alice.register_device(), bob.register_device()
+
+    def fail(*_args):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("app.api.messages._store_message", fail)
+    frame = envelope(bob, recipient)
+    with alice.ws(sender["id"]) as ws:
+        ws.send_json(frame)
+        error = ws.receive_json()
+    assert (error["code"], error["ref"]) == ("server_error", reference(frame))
+
+
+def test_other_errors_have_no_reference(make_account):
+    alice, bob = make_account(), make_account()
+    sender, recipient = alice.register_device(), bob.register_device()
+    plaintext = {"v": 1, "type": "message", "data": {"recipient_id": bob.id, "ciphertext": "hello"}}
+    offline = key_exchange(bob, recipient, handshake("init", new_session_id(), alice, sender, bob, recipient))
+    with alice.ws(sender["id"]) as ws:
+        for frame, code in (
+            (envelope(bob, recipient, sequence=0), "invalid_message"),
+            (plaintext, "downgrade_rejected"),
+            (offline, "device_offline"),
+        ):
+            ws.send_json(frame)
+            error = ws.receive_json()
+            assert error["code"] == code and "ref" not in error

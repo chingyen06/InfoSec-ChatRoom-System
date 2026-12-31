@@ -5,6 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from client.application.formal import formal_application
 from client.config import ClientSettings
@@ -20,6 +21,30 @@ from tests.client.test_schema_v2 import DEVICE, SERVER
 
 
 class RevocationWindowTests(unittest.TestCase):
+    def test_peer_fence_preserves_other_peer_text_runtime_and_worker_tasks(self):
+        peer = self.rest.peer.user_id, self.rest.peer.device_id
+        other = self.rest.second.user_id, self.rest.second.device_id
+        chat = self.window.chat
+        chat.runtime_id = "existing-runtime"
+        chat.sessions = {"revoked-session": SimpleNamespace(peer_user_id=peer[0], peer_device_id=peer[1]),
+                         "other-session": SimpleNamespace(peer_user_id=other[0], peer_device_id=other[1])}
+        chat.remember("revoked-message", "remove", peer=peer)
+        chat.remember("other-message", "keep", peer=other)
+        self.window._chat_busy.add("send")
+        self.window._pending_sends["other-send"] = (*other, "other-session")
+        epoch = self.window._chat_epoch
+        with patch.object(self.worker, "cancel_channels", wraps=self.worker.cancel_channels) as cancel:
+            self.window._prevent_peer_chat(*peer)
+        cancel.assert_not_called()
+        self.assertEqual(self.window._chat_epoch, epoch)
+        self.assertEqual(chat.runtime_id, "existing-runtime")
+        self.assertEqual(chat.text, {"other-message": "keep"})
+        self.assertEqual(set(chat.sessions), {"other-session"})
+        self.assertIn("other-send", self.window._pending_sends)
+        self.assertIn("send", self.window._chat_busy)
+        chat.remember("late-message", "discard", peer=peer)
+        self.assertNotIn("late-message", chat.text)
+
     def setUp(self):
         import tkinter as tk
         try:

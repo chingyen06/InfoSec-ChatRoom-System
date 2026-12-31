@@ -47,6 +47,15 @@ class TrustedKeyCache:
         self._entries = {}
         self._lock = threading.Lock()
 
+    @property
+    def refresh_interval(self):
+        # The independent device resolver also has a 60-second default lease.
+        return min(self._ttl, 60) / 2
+
+    @property
+    def retry_interval(self):
+        return self.refresh_interval / 10
+
     @staticmethod
     def matches(candidate, key):
         return (isinstance(key, Ed25519PublicKey)
@@ -69,6 +78,11 @@ class TrustedKeyCache:
     def remove(self, peer_user_id, peer_device_id):
         with self._lock:
             self._entries.pop((peer_user_id, peer_device_id), None)
+
+    def remaining(self, peer_user_id, peer_device_id):
+        with self._lock:
+            entry = self._entries.get((peer_user_id, peer_device_id))
+            return max(0, entry[1] - self._clock()) if entry is not None else 0
 
     def clear(self):
         with self._lock:

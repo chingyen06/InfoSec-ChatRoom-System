@@ -29,6 +29,7 @@ class TransferReply:
     code: str = ""
     review: TransferReview | None = None
     count: int = 0
+    omitted: int = 0
 
 
 def _decode(code):
@@ -143,7 +144,7 @@ class _Session:
             self.operation = await work.run(lambda: TransferSource(self.endpoint, request, manager))
             self.terms = self.operation.terms
             self.stage = "proof"
-            return TransferReply(self.stage, encode_base64(self.terms.encode()))
+            return TransferReply(self.stage, encode_base64(self.terms.encode()), omitted=self.operation.omitted)
         if action == "review" and self.stage in ("challenge", "proof"):
             raw = _decode(code)
             if self.stage == "challenge":
@@ -166,14 +167,14 @@ class _Session:
             await work.run(lambda: self.operation.accept(delivery))
             preview = await work.run(lambda: self.operation.restore(dry_run=True))
             self.stage = "restore"
-            return TransferReply(self.stage, count=preview.result.inserted)
+            return TransferReply(self.stage, count=preview.result.inserted, omitted=self.operation.omitted)
         if action == "restore" and self.stage == "restore":
             require(confirmed is True)
             delivery = await self.relay.receive(self.terms)
             require(digest(delivery.grant) == self.ref)
             result = await work.run(self.operation.restore)
             self.stage = "done"
-            return TransferReply(self.stage, count=result.result.inserted)
+            return TransferReply(self.stage, count=result.result.inserted, omitted=self.operation.omitted)
         require(False)
 
 

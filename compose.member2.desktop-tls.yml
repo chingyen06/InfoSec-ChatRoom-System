@@ -1,0 +1,26 @@
+# Client-only overlay. The Backend must already offer TLS at the supplied URL.
+# Mount a public CA bundle; Server certificates and private keys belong to deployment.
+x-client-tls-env: &client-tls-env
+  CHAT_CLIENT_REST_URL: ${M2_TLS_REST_URL:?Provide the confirmed HTTPS Backend URL}
+  CHAT_CLIENT_WS_URL: ${M2_TLS_WS_URL:?Provide the confirmed WSS Backend URL}
+  SSL_CERT_FILE: /run/client-tls/ca.pem
+
+x-client-ca: &client-ca
+  type: bind
+  source: ${M2_TLS_CA_FILE:?Provide the public CA bundle file path}
+  target: /run/client-tls/ca.pem
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  alice:
+    environment:
+      <<: *client-tls-env
+    volumes:
+      - *client-ca
+  bob:
+    environment:
+      <<: *client-tls-env
+    volumes:
+      - *client-ca

@@ -80,10 +80,13 @@ class PeerTrust:
     fingerprints: Fingerprints
     state: TrustState
     revision: int
+    username: str | None = None
 
     def __post_init__(self):
         validate_scope(self.scope)
         peer_id(self.user_id, self.device_id)
+        if self.username is not None and (type(self.username) is not str or not 1 <= len(self.username) <= 64):
+            raise TrustError("Invalid peer username")
         if (type(self.state) is not TrustState or type(self.revision) is not int or self.revision < 1
                 or type(self.fingerprints) is not Fingerprints):
             raise TrustError("Invalid trust record")
@@ -95,10 +98,11 @@ class PeerTrust:
     def unverified(cls, scope, candidate):
         fingerprints = candidate_fingerprints(candidate)
         return cls(scope, candidate.user_id, candidate.device_id, candidate.x25519_public_key,
-                   candidate.ed25519_public_key, fingerprints, TrustState.UNVERIFIED, 1)
+                   candidate.ed25519_public_key, fingerprints, TrustState.UNVERIFIED, 1, candidate.username)
 
     def matches(self, candidate):
         return (type(candidate) is DeviceCandidate and candidate.user_id == self.user_id
+                and candidate.username == self.username
                 and candidate.device_id == self.device_id and candidate.x25519_public_key == self.x25519_public_key
                 and candidate.ed25519_public_key == self.ed25519_public_key)
 
@@ -108,16 +112,31 @@ class PeerTrust:
                 or (candidate.user_id, candidate.device_id) != (self.user_id, self.device_id)):
             raise TrustError("Wrong peer")
         if self.state is TrustState.TRUSTED and not self.matches(candidate):
-            return replace(self, state=TrustState.KEY_CHANGED, revision=self.revision + 1)
-        return self
+            # The server's name is not evidence, so an unnamed record never adopts
+            # it. With unchanged keys, ask for confirmation, not a key change.
+            state = TrustState.UNVERIFIED if self._matches_unnamed(candidate) else TrustState.KEY_CHANGED
+        elif self.needs_name and not self._matches_unnamed(candidate):
+            state = TrustState.KEY_CHANGED
+        else:
+            return self
+        return replace(self, state=state, revision=self.revision + 1)
+
+    @property
+    def needs_name(self):
+        """Approved before usernames were pinned; unusable until confirmed again."""
+        return self.state is TrustState.UNVERIFIED and self.username is None
+
+    def _matches_unnamed(self, candidate):
+        return self.username is None and self.matches(replace(candidate, username=None))
 
     def approve(self, candidate, expected: Fingerprints):
         if (self.state not in (TrustState.UNVERIFIED, TrustState.KEY_CHANGED)
                 or type(candidate) is not DeviceCandidate or candidate.availability is not DeviceAvailability.ACTIVE
                 or (candidate.user_id, candidate.device_id) != (self.user_id, self.device_id)
+                or (self.username is not None and self.username != candidate.username)
                 or not verify_candidate(candidate, expected)):
             raise TrustError("Peer approval rejected")
-        return replace(self, x25519_public_key=candidate.x25519_public_key,
+        return replace(self, username=candidate.username, x25519_public_key=candidate.x25519_public_key,
                        ed25519_public_key=candidate.ed25519_public_key, fingerprints=candidate_fingerprints(candidate),
                        state=TrustState.TRUSTED, revision=self.revision + 1)
 

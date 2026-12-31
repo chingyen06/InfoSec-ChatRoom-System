@@ -1,0 +1,7 @@
+# Overlay tests/device/compose.recovery.yml; use only a fresh disposable project.
+# Client uses cryptography 49; the existing TLS relay keeps its Server 46 profile.
+services:
+  acceptance:
+    environment:
+      M2_ARCHIVE_TLS_FIXTURE: "1"
+    entrypoint: ["python", "-B", "-m", "tests.member2_backend.archive_gate"]

@@ -160,6 +160,11 @@ class TransferTarget:
                 finally:
                     self._keys.ledger.fail(str(self.request.request_id))
 
+    @property
+    def omitted(self):
+        """Copies left out by the last preview or restore. Their envelopes are kept."""
+        return len(self._manager._repository.omitted)
+
     def restore(self, *, dry_run=False):
         with self._lock:
             require(type(dry_run) is bool and not self._closed and self._keys.slot is not None)
